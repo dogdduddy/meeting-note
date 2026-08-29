@@ -10,7 +10,16 @@ const PORT = 3456;
 
 const WHISPER_CLI = "build/bin/whisper-cli";
 const WHISPER_STREAM = "build/bin/whisper-stream";
-const WHISPER_MODEL = "models/ggml-large-v3-turbo-q5_0.bin";
+
+// PLAN.md Phase 1-3 — 실시간/정밀 모델 분리.
+// 근거는 오류 독립성이 아니라 실시간성이다 (§10 결정 2, 리스크 4).
+// large-v3-turbo 는 [Start speaking] 까지 35초를 넘긴다 (§2-4).
+const STREAM_MODEL = "models/ggml-small.bin";
+const CLI_MODEL = "models/ggml-large-v3-turbo-q5_0.bin";
+
+// readiness: SLA 초과는 "느림" 경고, hard timeout 초과는 "실패" (§7 Phase 1-4)
+const READY_SLA_MS = 20000;
+const READY_HARD_TIMEOUT_MS = 120000;
 const MEETINGS_DIR = "meetings";
 
 // ─── KST 시간 유틸 ──────────────────────────────────
@@ -101,30 +110,75 @@ function broadcast(type, data) {
 }
 
 // ─── whisper-stream 실시간 STT ──────────────────────
-function startWhisperStream(prompt) {
+function startWhisperStream() {
   if (!fs.existsSync(WHISPER_STREAM)) {
     console.log("[System] whisper-stream 바이너리 없음 — 실시간 STT 건너뜀");
     return;
   }
 
+  // PLAN.md Phase 1-1 — 이 빌드의 whisper-stream 에는 --prompt 가 없다 (§2-1).
+  //   붙이면 "error: unknown argument" 로 즉시 종료하는데 exit code 가 0 이라
+  //   정상 종료로 기록됐고, 그래서 realtime.txt 가 4개월간 0바이트였다.
+  //   → 실시간 전사에는 주제·용어집을 넣을 수 없다. 대신 §4-6 판정기에 넘긴다.
+  // PLAN.md Phase 1-2 — -c 1 제거. 이 머신의 캡처 디바이스는 #0 하나뿐이고 (§2-4)
+  //   지금은 SDL 폴백으로 동작하지만 버전이 바뀌면 달라질 수 있다. 기본값(-1)을 쓴다.
   const args = [
-    "-m", WHISPER_MODEL,
+    "-m", STREAM_MODEL,
     "-l", "ko",
     "--step", "3000",
     "--length", "8000",
     "-vth", "0.6",
     "--keep", "200",
-    "-c", "1",
   ];
-  if (prompt) args.push("--prompt", prompt);
 
-  console.log(`[System] whisper-stream 시작`);
+  console.log(`[System] whisper-stream 시작 (model: ${STREAM_MODEL})`);
 
   whisperStreamProc = spawn(WHISPER_STREAM, args, { cwd: __dirname });
 
+  // ── Phase 1-4: 장애 감지 3종 ──
+  // 종료 코드만 믿으면 안 된다 — 인자 오류에도 code 0 이 온다 (§2-1).
+  const spawnedAt = Date.now();
+  let ready = false;
+  let slaTimer = null;
+  let hardTimer = null;
+
+  const clearTimers = () => {
+    if (slaTimer) clearTimeout(slaTimer);
+    if (hardTimer) clearTimeout(hardTimer);
+    slaTimer = hardTimer = null;
+  };
+
+  slaTimer = setTimeout(() => {
+    if (!ready) {
+      const msg = `실시간 STT 준비가 ${READY_SLA_MS / 1000}초를 넘겼습니다 (모델 로딩 중)`;
+      console.log(`[System] ${msg}`);
+      broadcast("recording-error", { message: msg, severity: "warn" });
+    }
+  }, READY_SLA_MS);
+
+  hardTimer = setTimeout(() => {
+    if (!ready) {
+      const msg = `실시간 STT가 ${READY_HARD_TIMEOUT_MS / 1000}초 안에 준비되지 않았습니다 — 중단합니다`;
+      console.error(`[System] ${msg}`);
+      broadcast("recording-error", { message: msg, severity: "error" });
+      if (whisperStreamProc) whisperStreamProc.kill("SIGKILL");
+    }
+  }, READY_HARD_TIMEOUT_MS);
+
   let buffer = "";
   whisperStreamProc.stdout.on("data", (chunk) => {
-    buffer += chunk.toString();
+    const raw = chunk.toString();
+
+    // readiness 는 stdout 에서 온다 (stderr 아님 — 스트림이 다르다).
+    if (!ready && raw.includes("[Start speaking]")) {
+      ready = true;
+      clearTimers();
+      const elapsed = Date.now() - spawnedAt;
+      console.log(`[System] whisper-stream readiness ${elapsed}ms (SLA ${READY_SLA_MS}ms)`);
+      broadcast("log", { message: `실시간 STT 준비 완료 (${(elapsed / 1000).toFixed(1)}초)` });
+    }
+
+    buffer += raw;
     const lines = buffer.split("\n");
     buffer = lines.pop(); // 마지막 불완전한 라인은 버퍼 유지
 
@@ -148,11 +202,30 @@ function startWhisperStream(prompt) {
 
   whisperStreamProc.stderr.on("data", (chunk) => {
     const msg = chunk.toString().trim();
-    if (msg) console.log(`[whisper-stream] ${msg}`);
+    if (!msg) return;
+    console.log(`[whisper-stream] ${msg}`);
+
+    // 인자 오류·초기화 실패는 전부 stderr 로 온다. 지금까지 여기서 끊겨 UI에 안 보였다 (§2-1).
+    if (/\berror\b:/i.test(msg) || /failed to/i.test(msg)) {
+      broadcast("recording-error", { message: `실시간 STT: ${msg.split("\n")[0]}`, severity: "error" });
+    }
+    // Phase 1-2 — 캡처 디바이스 목록을 로그로 남긴다
+    if (/capture device/i.test(msg)) {
+      broadcast("log", { message: msg.split("\n").find((l) => /capture device/i.test(l)) || msg });
+    }
   });
 
   whisperStreamProc.on("close", (code) => {
-    console.log(`[System] whisper-stream 종료 (code: ${code})`);
+    clearTimers();
+    const alive = Date.now() - spawnedAt;
+    console.log(`[System] whisper-stream 종료 (code: ${code}, 생존 ${alive}ms, readiness ${ready ? "도달" : "미도달"})`);
+    // code 0 이어도 readiness 전에 죽었으면 실패다 (§2-1의 교훈)
+    if (!ready && isRecording && !isPaused) {
+      broadcast("recording-error", {
+        message: `실시간 STT가 준비 전에 종료됐습니다 (code ${code}, ${alive}ms) — stderr 로그를 확인하세요`,
+        severity: "error",
+      });
+    }
     whisperStreamProc = null;
   });
 
@@ -246,7 +319,7 @@ function stopSoxRecording() {
 function runWhisperCli(wavPath, prompt) {
   return new Promise((resolve, reject) => {
     const args = [
-      "-m", WHISPER_MODEL,
+      "-m", CLI_MODEL,
       "-f", wavPath,
       "-l", "ko",
       "-bs", "5",
@@ -432,7 +505,8 @@ app.get("/api/status", (req, res) => {
     lineCount: realtimeLines.length,
     whisperExists: fs.existsSync(WHISPER_CLI),
     whisperStreamExists: fs.existsSync(WHISPER_STREAM),
-    modelExists: fs.existsSync(WHISPER_MODEL),
+    modelExists: fs.existsSync(CLI_MODEL),
+    streamModelExists: fs.existsSync(STREAM_MODEL),
     whisperDir: __dirname,
   });
 });
@@ -444,8 +518,12 @@ app.post("/api/start", (req, res) => {
   if (!fs.existsSync(WHISPER_CLI)) {
     return res.status(500).json({ error: `whisper-cli를 찾을 수 없습니다: ${WHISPER_CLI}` });
   }
-  if (!fs.existsSync(WHISPER_MODEL)) {
-    return res.status(500).json({ error: `모델 파일을 찾을 수 없습니다: ${WHISPER_MODEL}` });
+  if (!fs.existsSync(CLI_MODEL)) {
+    return res.status(500).json({ error: `정밀 STT 모델을 찾을 수 없습니다: ${CLI_MODEL}` });
+  }
+  if (!fs.existsSync(STREAM_MODEL)) {
+    // 실시간 STT 없이도 정밀 STT 는 돌아가므로 중단하지 않고 경고만 한다
+    console.log(`[System] 경고: 실시간 STT 모델 없음 (${STREAM_MODEL}) — 실시간 전사 건너뜀`);
   }
 
   if (!isPaused) {
@@ -464,10 +542,10 @@ app.post("/api/start", (req, res) => {
     fs.writeFileSync(path.join(currentMeetingDir, "meta.json"), JSON.stringify(currentMeta, null, 2), "utf-8");
 
     // whisper-stream 실시간 STT 시작
-    startWhisperStream(currentPrompt);
+    startWhisperStream();
   } else {
     // 일시정지에서 재개 — whisper-stream도 재시작
-    startWhisperStream(currentPrompt);
+    startWhisperStream();
   }
 
   // sox 녹음 시작
@@ -509,7 +587,7 @@ app.post("/api/resume", (req, res) => {
   recordingWavPath = path.join(currentMeetingDir, `part_${String(partNum).padStart(3, "0")}.wav`);
 
   startSoxRecording(recordingWavPath);
-  startWhisperStream(currentPrompt);
+  startWhisperStream();
 
   broadcast("status", { isRecording: true, isPaused: false });
   res.json({ ok: true });
@@ -764,7 +842,8 @@ server.listen(PORT, () => {
   console.log("  ╠══════════════════════════════════════════╣");
   console.log(`  ║  whisper-cli:    ${fs.existsSync(WHISPER_CLI) ? "✅ found" : "❌ not found"}              ║`);
   console.log(`  ║  whisper-stream: ${fs.existsSync(WHISPER_STREAM) ? "✅ found" : "❌ not found"}              ║`);
-  console.log(`  ║  Model:          ${fs.existsSync(WHISPER_MODEL) ? "✅ found" : "❌ not found"}              ║`);
+  console.log(`  ║  Model(정밀):    ${fs.existsSync(CLI_MODEL) ? "✅ found" : "❌ not found"}              ║`);
+  console.log(`  ║  Model(실시간):  ${fs.existsSync(STREAM_MODEL) ? "✅ found" : "❌ not found"}              ║`);
   console.log("  ╚══════════════════════════════════════════╝");
   console.log("");
   console.log("  파이프라인: 실시간STT → 정밀STT → (로컬 병합 미구현: 정밀 결과 사용)");
