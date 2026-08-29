@@ -202,7 +202,7 @@ LF 개수 = 31    CR 개수 = 60    ESC[2K 개수 = 60
 |---|---|---|
 | `realtime.txt` | **2026-04-20 이후 전 세션 0 바이트 (15개 세션)** | 병합의 한쪽 입력 부재 → 최우선 수리 |
 | `sox` | **미설치** | 녹음 현재 동작 불가. `ffmpeg`는 설치됨 |
-| `build/bin/whisper-cli` | 실행권한 없음 (`-rw-------`) | 정밀 STT 실행 불가. Drive 동기화로 유실 추정 |
+| `build/bin/whisper-cli` | 실행권한 없음 (`-rw-------`) → **2026-08-29 복구** | **git에는 `100755`로 기록돼 있었다** — 유실은 작업 트리에서만 일어난 Drive 동기화 문제로 **확인**됐다. 재클론하면 정상이다 |
 | `build/bin/whisper-stream` | 정상 (SDL2 OK, 마이크 캡처 확인) | — |
 | 캡처 디바이스 | **`#0` 하나뿐** (`MacBook Pro 마이크`) | 코드의 `-c 1` 은 SDL 폴백으로 동작하나 제거 대상 |
 | whisper-cli 옵션 | `--no-timestamps` 사용 중 | 정밀 전사본에 시간 정보 없음 → 시간 기반 창 정렬 불가 |
@@ -216,7 +216,7 @@ LF 개수 = 31    CR 개수 = 60    ESC[2K 개수 = 60
 | `models/` | `ggml-large-v3-turbo-q5_0.bin` (547MB) **하나뿐** | Phase 1-3의 `small`(~500MB)은 **아직 없다. 내려받아야 한다** |
 | git 작업 속도 | Drive 마운트 + `node_modules` 635개로 **`git status`가 2분 내 완료되지 않음** | Phase 0-2(`.gitignore`)는 위생 문제가 아니라 **작업 가능성 문제**다 |
 | 하드웨어 | Apple M4 Pro / RAM 24GB | 4B급 로컬 LLM은 여유 |
-| git | **커밋 0건**, 인덱스 **646개 중 635개가 `node_modules`** | 초기 커밋 전 `.gitignore` 정리 필수 |
+| git | **관찰 오류였다.** 커밋은 **5개 존재**했고, `refs/heads/main`이 2026-04-09부터 **stale lock에 막혀** 있어 `git log`가 "no commits yet"으로 답했을 뿐이다. remote도 있다(`github.com/dogdduddy/meeting-note`) | **2026-08-29 복구 완료** — lock 2개 제거, `main`/`origin/main` → `67ca7e0`. `node_modules` 635개 추적 중단 |
 
 > **검증 데이터 부재:** `realtime`과 `precise`가 **동시에** 채워진 세션이 **하나도 없다.**
 > (04-09 이전은 realtime만, 04-20 이후는 precise만)
@@ -973,8 +973,13 @@ LLM_DISABLE_THINKING=1                   # Qwen thinking 모드 차단
 | 8 | 로컬 요약 + Gemini 완전 제거 | 완료 기준 1~5 |
 | 9 | UI · 지속 튜닝 | — |
 
-### Phase 0 — Gemini 즉시 비활성화 & 위생 · *1~2시간*
+### Phase 0 — Gemini 즉시 비활성화 & 위생 · *1~2시간* · **완료 (2026-08-29, `407cdf7`)**
 외부 전송 제거가 목적인데 Phase 8까지 미룰 이유가 없다.
+
+> **실행 중 발견:** 0-2를 "초기 커밋"으로 계획했으나 **저장소에는 이미 커밋 5개가 있었다.**
+> `refs/heads/main`이 stale lock에 막혀 `git log`가 "no commits yet"을 반환하고 있었을 뿐이다.
+> 계획대로 초기 커밋을 만들었다면 **이력 5개를 버린 root 커밋이 생기고 origin과 갈라졌을 것이다.**
+> → lock 제거 후 `67ca7e0` 위에 일반 커밋으로 올렸다. `origin`은 아직 **push하지 않았다.**
 
 - **0-1** `runGeminiMerge` / `runGeminiSummary` **호출 지점 제거** (함수 본체 삭제는 Phase 8)
   - 녹음 종료([server.js:607](server.js:607)) → `merged.txt = precise.txt` 로 폴백
