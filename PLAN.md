@@ -403,7 +403,40 @@ while (is_running) {
 
 > **다만 경로 2는 Phase 2~3의 모양을 바꾼다.** 재빌드가 Phase 2의 선행 조건이 되고,
 > Phase 3A(후보 A spike)는 **불필요해진다**(코드로 이미 실패가 확정됐으므로).
-> → **이 결정 전까지 Phase 2를 시작하지 않는다.** Phase 1은 영향 없다.
+
+**결정: 경로 2 채택 (2026-08-30).** 기준 빌드 확보까지 완료 — §2-9.
+
+### 2-9. 기준 재빌드 검증 완료 (2026-08-30)
+
+패치 전에 **"기존 동작을 그대로 재현하는 빌드"** 부터 확보했다. 패치의 효과를 분리해서 보려면 기준선이 필요하다.
+
+| 항목 | 결과 |
+|---|---|
+| 소스 위치 | Drive → **`~/whisper.cpp`(로컬 디스크)로 복사.** 1,653 파일 / 29MB / 25분 (placeholder 개별 다운로드라 느림) |
+| 모델 | `ggml-small.bin` 465MB → **`~/whisper-models/`(로컬).** 프로젝트 `models/`에는 심볼릭 링크 |
+| configure | `-DWHISPER_SDL2=ON -DCMAKE_PREFIX_PATH=/opt/homebrew -DBUILD_SHARED_LIBS=OFF` — **cmake 4.3.1에서 정책 우회 불필요했다** |
+| 백엔드 | Metal + BLAS(Accelerate) 포함, SDL2 = `sdl2-compat 2.32.70` |
+| 빌드 시간 | **18초** (증분은 더 짧다) |
+| **바이너리 일치** | whisper-cli **3,133,448B** vs 기존 3,133,336B / whisper-stream **3,079,392B** vs 기존 3,079,216B — **차이 112·176B** |
+| 옵션 | 새 `--help` 출력이 기존과 **완전히 동일** |
+| end-to-end | `whisper-cli + ggml-small.bin + samples/jfk.wav` **정상 전사** (total 586ms) |
+
+> **바이너리 크기가 100~200바이트 차이로 재현됐다는 것은, 이 소스 트리가 현재 쓰는 바이너리를 만든 그 트리와
+> 사실상 같다는 뜻이다.** 패치 결과를 기존 동작과 비교할 수 있는 기준선이 확보됐다.
+> (처음 빌드한 동적 링크 바이너리는 786KB + `@rpath/libggml*.dylib` 의존이라 배포 방식이 달라진다 →
+> `BUILD_SHARED_LIBS=OFF` 로 기존과 같은 단일 정적 바이너리를 만들었다.)
+
+**덤으로 확인된 것 — `-oj` JSON 스키마 (Phase 4-1의 입력 계약):**
+
+```json
+{ "systeminfo": …, "model": …, "params": …, "result": …,
+  "transcription": [
+    { "timestamps": { "from": "00:00:00,000", "to": "00:00:11,000" },
+      "offsets":    { "from": 0, "to": 11000 },
+      "text": " And so my fellow Americans, …" } ] }
+```
+
+→ `offsets` 가 **밀리초 정수**다. `precise.jsonl` 변환은 이 필드를 쓴다. 문자열 `timestamps` 는 파싱하지 않는다.
 
 ---
 
