@@ -554,7 +554,7 @@ function handleTranscribing(data) {
     case "merging":
       statusDot.className = "status-dot merging";
       timer.className = "timer merging";
-      document.getElementById("processingTitle").textContent = "Gemini 교차 검증 중";
+      document.getElementById("processingTitle").textContent = "병합";
       document.getElementById("processingMsg").textContent = data.message || "두 텍스트를 비교하여 최종 교정 중...";
       setPipelineStep("merge");
       break;

@@ -595,23 +595,21 @@ app.post("/api/stop", async (req, res) => {
       lineCount: transcriptLines.length,
     });
 
-    // STEP 2: Gemini 교차 검증 병합
+    // STEP 2: 병합
+    //
+    // PLAN.md Phase 0-1 — 외부 AI(Gemini CLI) 호출을 제거했다.
+    // 이것은 "기본 비활성화"가 아니라 무조건 우회다. 환경변수·설정·숨은 플래그 등
+    // 다시 켤 수 있는 경로를 두지 않는다 (PLAN.md §10 결정 7).
+    // 로컬 정렬 기반 병합은 Phase 6~7에서 lib/align.js + lib/merge.js 로 들어온다.
+    // 그때까지 merged.txt 는 precise.txt 와 동일하다 — 이는 §4-8 불변조건 5(폴백 항등성)와
+    // 같은 상태이므로, 병합이 붙어도 이 파일의 의미는 바뀌지 않는다.
     broadcast("transcribing", {
       status: "merging",
       step: "merge",
-      message: "Gemini가 두 텍스트를 교차 검증 중...",
+      message: "로컬 병합 미구현 — 정밀 STT 결과를 그대로 사용합니다",
     });
 
-    let mergedText = preciseText; // 폴백
-    try {
-      mergedText = await runGeminiMerge(realtimeText, preciseText, currentMeta);
-    } catch (err) {
-      console.error(`[System] Gemini 병합 실패, 정밀 텍스트로 폴백: ${err.message}`);
-      broadcast("transcribing", {
-        status: "merge-fallback",
-        message: "Gemini 병합 실패 — 정밀 STT 텍스트를 사용합니다",
-      });
-    }
+    const mergedText = preciseText;
 
     fs.writeFileSync(path.join(currentMeetingDir, "merged.txt"), mergedText, "utf-8");
 
@@ -629,8 +627,15 @@ app.post("/api/stop", async (req, res) => {
   }
 });
 
-// ─── API: Gemini 요약 ───────────────────────────────
+// ─── API: 요약 ──────────────────────────────────────
 app.post("/api/summarize", async (req, res) => {
+  // PLAN.md Phase 0-1 — 외부 AI 요약 제거. 되살릴 수 있는 경로를 두지 않는다.
+  // 로컬 map-reduce 요약은 Phase 8에서 lib/summarize.js 로 들어온다 (§4-9).
+  return res.status(501).json({
+    error: "로컬 요약이 아직 구현되지 않았습니다 (PLAN.md Phase 8). 외부 AI 요약은 제거되었습니다.",
+  });
+
+  // eslint-disable-next-line no-unreachable
   if (isRecording) return res.status(400).json({ error: "녹음 중에는 요약 불가" });
 
   // merged > precise > realtime 순서로 텍스트 결정

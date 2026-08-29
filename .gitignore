@@ -1,3 +1,13 @@
+# 의존성 — 재설치 가능. Drive 마운트에서 git 조작을 마비시키므로 반드시 제외 (PLAN.md §2-4)
+node_modules/
+
+# 대용량 산출물·모델 — 저장소에 넣지 않는다
 /models
 /meetings
+
+# 에디터·OS
 /.idea
+.DS_Store
+
+# 백업
+*.bak
