@@ -767,6 +767,6 @@ server.listen(PORT, () => {
   console.log(`  ║  Model:          ${fs.existsSync(WHISPER_MODEL) ? "✅ found" : "❌ not found"}              ║`);
   console.log("  ╚══════════════════════════════════════════╝");
   console.log("");
-  console.log("  파이프라인: 실시간STT → 정밀STT → Gemini병합 → 요약");
+  console.log("  파이프라인: 실시간STT → 정밀STT → (로컬 병합 미구현: 정밀 결과 사용)");
   console.log("");
 });
