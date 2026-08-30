@@ -393,6 +393,45 @@ async function t(name, envOrFn, maybeFn) {
       // teardown 이 SIGKILL 까지 해서 고아를 남기지 않는지는 아래 총계에서 확인한다
     });
 
+  await t("신호 지표가 없는(구형) 바이너리 → stop 이 rejected",
+    { FAKE_MODE: "missing-signal-fields" }, async (srv) => {
+      const r = await req("/api/start", "POST", {});
+      assert.strictEqual(r.status, 200, r.raw);
+      const stop = await req("/api/stop");
+      assert.notStrictEqual(stop.status, 200, "신호 지표 없이 성공하면 게이트가 없는 것과 같다");
+      const reasons = (stop.body.parts[0].reasons || []).join(" ");
+      assert.ok(/신호 지표|signal/i.test(reasons), reasons);
+    });
+
+  await t("3초 이상 digital zero → rejected + capture report 에 signal 기록",
+    { FAKE_SIGNAL: "zero", FAKE_SAMPLES: "80000" }, async (srv) => {
+      const r = await req("/api/start", "POST", {});
+      assert.strictEqual(r.status, 200, r.raw);
+      const dir = r.body.meetingDir;
+      const stop = await req("/api/stop");
+      assert.notStrictEqual(stop.status, 200, "digital zero 인데 성공했다");
+      const reasons = (stop.body.parts[0].reasons || []).join(" ");
+      assert.ok(/신호가 없습니다/.test(reasons), reasons);
+
+      const rep = JSON.parse(fs.readFileSync(path.join(dir, "capture_report.json"), "utf-8"));
+      assert.strictEqual(rep.parts[0].status, "rejected");
+      assert.strictEqual(rep.parts[0].signal.nonzero_samples, 0);
+      assert.ok(rep.parts[0].reasons.length > 0);
+    });
+
+  await t("신호가 있으면 accepted 되고 report 에 peak 가 남는다",
+    { FAKE_SAMPLES: "80000" }, async (srv) => {
+      const r = await req("/api/start", "POST", {});
+      const dir = r.body.meetingDir;
+      const stop = await req("/api/stop");
+      assert.strictEqual(stop.status, 200, `신호가 있는데 실패: ${stop.raw}`);
+      const rep = JSON.parse(fs.readFileSync(path.join(dir, "capture_report.json"), "utf-8"));
+      assert.strictEqual(rep.parts[0].status, "accepted");
+      assert.ok(rep.parts[0].signal.peak_abs > 0, JSON.stringify(rep.parts[0].signal));
+      assert.ok(rep.parts[0].signal.nonzero_samples > 0);
+      await waitState("idle");
+    });
+
   const leftover = countFakeChildren();
   console.log(`\n테스트 종료 후 남은 fake 자식: ${leftover}`);
   if (leftover > 0) { console.error("  ❌ 고아 프로세스가 남았다"); fail++; }

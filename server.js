@@ -311,15 +311,22 @@ function startAttempt(part, opts = {}) {
         broadcast("level", { part: part.index, ...lv });
         // 3초가 넘도록 신호가 전혀 없으면 즉시 알린다.
         // 회의가 끝난 뒤에 알게 되면 늦다.
+        // mic-signal 전용 상태로 알린다. 일반 오류 배너를 쓰면 회복돼도 지울 수 없고,
+        // hideError() 로 지우면 무관한 오류까지 숨긴다.
         if (lv.written_samples >= 16000 * 3 && lv.signal_nonzero_samples === 0) {
           if (!part.noSignalWarned) {
             part.noSignalWarned = true;
             console.error(`[System] part ${part.index} 마이크 입력 신호 없음`);
-            broadcast("recording-error", {
+            broadcast("mic-signal", {
+              state: "missing",
               message: "마이크 입력 신호가 감지되지 않습니다. 마이크 권한과 입력 장치를 확인하세요.",
-              severity: "error",
             });
           }
+        } else if (lv.signal_nonzero_samples > 0 && part.noSignalWarned) {
+          // 사용자가 권한을 켜거나 말하기 시작한 경우 — 해제한다
+          part.noSignalWarned = false;
+          console.log(`[System] part ${part.index} 마이크 신호 회복 (peak ${lv.signal_peak_abs})`);
+          broadcast("mic-signal", { state: "restored" });
         }
       },
       onParseError: (e) => console.error(`[System] stdout 파싱 실패 (${e.reason}): ${e.line}`),

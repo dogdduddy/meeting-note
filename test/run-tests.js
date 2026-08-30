@@ -22,9 +22,12 @@ async function ta(name, fn) {
   catch (err) { console.error(`  ❌ ${name}\n     ${err.message}`); fail++; }
 }
 
+// 신호 지표는 필수 필드다 (없으면 게이트가 우회된다)
 const OK_STATS = {
   type: "stats", captured_samples: 1000, queued_samples: 1000, written_samples: 1000,
   overflow: false, write_error: false, ok: true,
+  signal_nonzero_samples: 950, signal_nonfinite_samples: 0,
+  signal_peak_abs: 0.15, signal_rms: 0.04,
 };
 const okStop = { exitCode: 0, signal: null, forcedKill: false };
 
@@ -166,7 +169,7 @@ t("파싱 실패가 있으면 거부", () => {
 
 console.log("\n[2b] 신호 게이트 (digital zero / NaN / 약한 신호)");
 
-const SIG_OK = { ...OK_STATS, signal_nonzero_samples: 900, signal_nonfinite_samples: 0, signal_peak_abs: 0.12, signal_rms: 0.03 };
+const SIG_OK = { ...OK_STATS };
 
 t("신호 있으면 accepted", () => {
   const v = evaluatePart({ stopResult: okStop, stats: SIG_OK, statsCount: 1, parseErrors: [], pcmPath });
@@ -203,6 +206,26 @@ t("약한 신호는 거부하지 않고 경고", () => {
   const v = evaluatePart({ stopResult: okStop, stats: low, statsCount: 1, parseErrors: [], pcmPath });
   assert.ok(v.accepted, v.reasons.join(" / "));
   assert.ok(v.warnings.some((w) => w.includes("매우 약합니다")), JSON.stringify(v.warnings));
+});
+
+t("stats 에 신호 지표가 없으면 파서가 거부", () => {
+  const { signal_nonzero_samples, signal_peak_abs, ...noSig } = OK_STATS;
+  const p = parseAll(JSON.stringify(noSig) + "\n");
+  assert.ok(p.parseErrors.some((e) => e.reason.includes("missing-or-invalid")), JSON.stringify(p.parseErrors));
+  assert.strictEqual(p.stats, null);
+});
+
+t("신호 지표 합이 written 을 넘으면 거부", () => {
+  const bad = { ...OK_STATS, signal_nonzero_samples: 999999 };
+  const p = parseAll(JSON.stringify(bad) + "\n");
+  assert.ok(p.parseErrors.some((e) => e.reason === "stats-signal-exceeds-written"));
+});
+
+t("evaluatePart 도 신호 지표 누락을 거부 (이중 방어)", () => {
+  const { signal_rms, ...noSig } = OK_STATS;
+  const v = evaluatePart({ stopResult: okStop, stats: noSig, statsCount: 1, parseErrors: [], pcmPath });
+  assert.ok(!v.accepted);
+  assert.ok(v.reasons.some((r) => r.includes("signal_rms")), v.reasons.join(" / "));
 });
 
 t("level 이벤트 파싱", () => {
@@ -259,6 +282,15 @@ console.log("\n[4] f32 → WAV 변환");
     }
     const missing = [...referenced].filter((id) => !declared.has(id));
     assert.strictEqual(missing.length, 0, `HTML 에 없는 ID 참조: ${missing.join(", ")}`);
+  });
+
+  await ta("mic-signal 배너 요소와 회복 경로가 존재한다", async () => {
+    const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf-8");
+    assert.ok(/id="micBanner"/.test(html), "micBanner 요소 없음");
+    assert.ok(/case "mic-signal"/.test(html), "mic-signal 케이스 없음");
+    assert.ok(/state === "restored"/.test(html) && /hideMicError\(\)/.test(html), "회복 경로 없음");
+    // 일반 hideError 로 mic 배너를 지우지 않아야 한다
+    assert.ok(!/case "mic-signal"[\s\S]{0,200}hideError\(\)/.test(html), "mic 회복이 일반 오류까지 숨긴다");
   });
 
   await ta("case \"status\" 가 하나뿐이다 (두 번째는 도달 불가)", async () => {

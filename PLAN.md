@@ -725,7 +725,12 @@ readiness·콜백 지연·카운터 일치는 입력 신호와 무관하므로 �
 {"type":"level","written_samples":51200,"signal_nonzero_samples":0,"signal_peak_abs":0.0,"signal_rms":0.0}
 ```
 
-`level` 은 **1초 간격**으로 나간다 — 긴 회의를 끝낸 뒤에야 무신호를 알면 늦다.
+`level` 은 **전용 reporter 스레드**가 1초 간격으로 낸다. 추론 루프 안에서 내면
+`--step 3000` 기준 3초+추론 지연 간격이 되어 "3초 내 경고" 를 보장할 수 없다.
+모든 NDJSON 출력(ready/window/stats/level)은 **하나의 mutex 로 직렬화**한다 — 줄이 섞이면 안 된다.
+
+**신호 지표는 writer thread 가 `fwrite` 로 실제 기록에 성공한 `w` 개만 집계**하고,
+로컬 누적 후 `m_metric_mutex` 로 publish 한다. 일반 `double` 을 녹음 중에 읽으면 data race 다.
 
 **서버 채택 규칙:**
 
@@ -734,6 +739,8 @@ readiness·콜백 지연·카운터 일치는 입력 신호와 무관하므로 �
 | `signal_nonfinite_samples > 0` | **rejected** (NaN/Inf) |
 | `written_samples ≥ 3초` 이고 `signal_nonzero_samples === 0` | **rejected** (마이크 입력 없음) |
 | 3초 미만의 digital zero | 판정하지 않음 (우연히 0일 수 있다) |
+| stats 에 신호 지표가 **없음** | **rejected** — 구형 바이너리면 게이트가 조용히 우회된다 |
+| `nonzero + nonfinite > written` | **rejected** (지표 자체가 모순) |
 | `0 < peak < 0.001` | **경고만** (`low-signal`). hard reject 하지 않는다 |
 
 `level` 이벤트로 3초 내에 UI 에 *"마이크 입력 신호가 감지되지 않습니다"* 를 띄우고,

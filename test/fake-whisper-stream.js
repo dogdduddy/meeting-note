@@ -21,10 +21,42 @@ const samples = Number(process.env.FAKE_SAMPLES || 16000);
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 
+// SIGTERM 핸들러를 **가장 먼저** 등록한다.
+// 뒤에 두면 PCM 을 쓰는 동안 도착한 SIGTERM 이 기본 동작(즉시 종료)으로 처리돼
+// stats 가 나가지 않는다. 실제로 그렇게 깨졌다.
+let onSigterm = () => process.exit(0);
+process.on("SIGTERM", () => { onSigterm(); });
+
+// FAKE_SIGNAL=zero 면 digital zero, 아니면 실제 신호를 쓴다.
+const signalMode = process.env.FAKE_SIGNAL || "normal";
+
 function writePcm(n) {
   if (!pcmOut) return 0;
-  fs.writeFileSync(pcmOut, Buffer.alloc(n * 4));
+  const buf = Buffer.alloc(n * 4);
+  if (signalMode !== "zero") {
+    for (let i = 0; i < n; i++) buf.writeFloatLE(Math.sin(i / 30) * 0.2, i * 4);
+  }
+  fs.writeFileSync(pcmOut, buf);
   return n;
+}
+
+// 실제 기록한 PCM 과 일치하는 지표를 낸다
+function signalStats(n) {
+  if (signalMode === "zero") {
+    return { signal_nonzero_samples: 0, signal_nonfinite_samples: 0, signal_peak_abs: 0, signal_rms: 0 };
+  }
+  let nz = 0, peak = 0, sumsq = 0;
+  for (let i = 0; i < n; i++) {
+    const v = Math.sin(i / 30) * 0.2;
+    if (v !== 0) nz++;
+    const a = Math.abs(v);
+    if (a > peak) peak = a;
+    sumsq += v * v;
+  }
+  return {
+    signal_nonzero_samples: nz, signal_nonfinite_samples: 0,
+    signal_peak_abs: peak, signal_rms: n ? Math.sqrt(sumsq / n) : 0,
+  };
 }
 
 // 특정 part 에서만 실패시킨다 (resume 실패 재현)
@@ -53,6 +85,11 @@ if (mode === "die-after-ready") {
   setTimeout(() => process.exit(3), 300);   // 예기치 않은 종료
 }
 
+onSigterm = () => {
+  if (mode === "ignore-sigterm") return;   // SIGKILL 경로 테스트
+  emitStatsAndExit();
+};
+
 function emitStatsAndExit() {
   if (mode === "no-stats") { process.exit(0); return; }
   const st = {
@@ -60,16 +97,19 @@ function emitStatsAndExit() {
     captured_samples: written, queued_samples: written, written_samples: written,
     overflow: false, write_error: false, ok: true,
     cb_count: 10, cb_max_us: 30, cb_avg_us: 4,
+    ...signalStats(written),
   };
+  // 구형 바이너리처럼 신호 지표를 아예 내지 않는 시나리오
+  if (mode === "missing-signal-fields") {
+    for (const k of ["signal_nonzero_samples", "signal_nonfinite_samples", "signal_peak_abs", "signal_rms"]) {
+      delete st[k];
+    }
+  }
   if (mode === "bad-stats") { st.ok = false; st.write_error = true; }
   out(st);
   if (mode === "dup-stats") out(st);
   process.stdout.write("", () => process.exit(mode === "exit7" || mode === "bad-stats" ? 7 : 0));
 }
 
-process.on("SIGTERM", () => {
-  if (mode === "ignore-sigterm") return;   // SIGKILL 경로 테스트
-  emitStatsAndExit();
-});
 
 setInterval(() => {}, 1000);   // 살아있기

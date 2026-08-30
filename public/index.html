@@ -291,6 +291,7 @@ button {
 
   <div class="error-banner" id="errorBanner"></div>
   <div class="warn-banner" id="warnBanner"></div>
+  <div class="error-banner" id="micBanner"></div>
 
   <div class="recording-setup">
     <div class="mode-toggle">
@@ -451,11 +452,10 @@ function connectWS() {
           showError(data.message);
         }
         break;
-      case "level":
-        // 입력 신호가 없으면 눈에 띄게 알린다
-        if (data.written_samples >= 48000 && data.signal_nonzero_samples === 0) {
-          showError("마이크 입력 신호가 감지되지 않습니다. 마이크 권한과 입력 장치를 확인하세요.");
-        }
+      case "mic-signal":
+        // 전용 배너다. 일반 오류 배너와 섞으면 회복 시 무관한 오류까지 숨기게 된다.
+        if (data.state === "missing") showMicError(data.message);
+        else if (data.state === "restored") hideMicError();
         break;
       case "stt-ready":
         // 준비가 끝났으므로 "느림" 경고를 해제한다
@@ -988,6 +988,16 @@ async function refreshState() {
     if (data && typeof data.state === "string") currentServerState = data.state;
   } catch (_) {}
   syncButtons();
+}
+
+// 마이크 신호 전용 배너 — 회복 시 이것만 해제한다
+function showMicError(msg) {
+  const b = document.getElementById("micBanner");
+  if (b) { b.textContent = msg; b.classList.add("visible"); }
+}
+function hideMicError() {
+  const b = document.getElementById("micBanner");
+  if (b) b.classList.remove("visible");
 }
 
 function showWarning(msg) { const b = document.getElementById("warnBanner"); b.textContent = msg; b.classList.add("visible"); }
