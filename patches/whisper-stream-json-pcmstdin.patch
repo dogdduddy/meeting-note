@@ -1,0 +1,306 @@
+--- a/examples/stream/stream.cpp
++++ b/examples/stream/stream.cpp
+@@ -6,6 +6,7 @@
+ #include "common.h"
+ #include "common-whisper.h"
+ #include "whisper.h"
++#include "audio-stdin.h"
+ 
+ #include <chrono>
+ #include <cstdio>
+@@ -14,6 +15,54 @@
+ #include <thread>
+ #include <vector>
+ 
++// ─────────────────────────────────────────────────────────────────────────────
++// meeting-app PLAN.md §2-8 경로 2 패치
++//
++//  --json       stdout 을 NDJSON(한 줄 = JSON 한 개)으로 낸다.
++//               ANSI/CR/패딩 파싱이 필요 없고, 시간은 벽시계가 아니라 **샘플 카운터**로 낸다.
++//               → §4-0-1 의 affine 보정이 불필요해진다 (드리프트가 애초에 생기지 않는다)
++//  --pcm-stdin  SDL 캡처 대신 stdin 에서 f32le mono 16kHz PCM 을 읽는다.
++//               → 단일 캡처 프로세스가 WAV 기록과 STT 양쪽에 같은 PCM 을 먹일 수 있다 (§4-0 후보 B-1)
++// ─────────────────────────────────────────────────────────────────────────────
++
++static std::string json_escape(const std::string & in) {
++    std::string out;
++    out.reserve(in.size() + 8);
++    for (unsigned char c : in) {
++        switch (c) {
++            case '"':  out += "\\\""; break;
++            case '\\': out += "\\\\"; break;
++            case '\n': out += "\\n";  break;
++            case '\r': out += "\\r";  break;
++            case '\t': out += "\\t";  break;
++            default:
++                if (c < 0x20) {
++                    char buf[8];
++                    snprintf(buf, sizeof(buf), "\\u%04x", c);
++                    out += buf;
++                } else {
++                    out += (char) c;  // UTF-8 은 그대로 통과
++                }
++        }
++    }
++    return out;
++}
++
++// SDL 캡처와 stdin PCM 을 같은 인터페이스로 다룬다.
++// 변수명을 audio 로 유지해 기존 호출부(audio.get/clear/pause/resume)를 그대로 쓴다.
++struct audio_src {
++    audio_async * sdl  = nullptr;
++    audio_stdin * pipe = nullptr;
++
++    void get(int ms, std::vector<float> & v, uint64_t * end_sample = nullptr) {
++        if (sdl) { sdl->get(ms, v, end_sample); } else { pipe->get(ms, v, end_sample); }
++    }
++    bool clear()  { return sdl ? sdl->clear()  : pipe->clear();  }
++    bool resume() { return sdl ? sdl->resume() : pipe->resume(); }
++    bool pause()  { return sdl ? sdl->pause()  : pipe->pause();  }
++    bool eof() const { return pipe ? pipe->eof() : false; }
++};
++
+ // command-line parameters
+ struct whisper_params {
+     int32_t n_threads  = std::min(4, (int32_t) std::thread::hardware_concurrency());
+@@ -37,6 +86,8 @@
+     bool save_audio    = false; // save audio to wav file
+     bool use_gpu       = true;
+     bool flash_attn    = true;
++    bool json_output   = false; // NDJSON 출력 (meeting-app)
++    bool pcm_stdin     = false; // stdin 에서 PCM 입력 (meeting-app)
+ 
+     std::string language  = "en";
+     std::string model     = "models/ggml-base.en.bin";
+@@ -75,6 +126,8 @@
+         else if (arg == "-ng"   || arg == "--no-gpu")        { params.use_gpu       = false; }
+         else if (arg == "-fa"   || arg == "--flash-attn")    { params.flash_attn    = true; }
+         else if (arg == "-nfa"  || arg == "--no-flash-attn") { params.flash_attn    = false; }
++        else if (arg == "-j"    || arg == "--json")          { params.json_output   = true; }
++        else if (                  arg == "--pcm-stdin")     { params.pcm_stdin     = true; }
+ 
+         else {
+             fprintf(stderr, "error: unknown argument: %s\n", arg.c_str());
+@@ -114,6 +167,8 @@
+     fprintf(stderr, "  -ng,      --no-gpu        [%-7s] disable GPU inference\n",                          params.use_gpu ? "false" : "true");
+     fprintf(stderr, "  -fa,      --flash-attn    [%-7s] enable flash attention during inference\n",        params.flash_attn ? "true" : "false");
+     fprintf(stderr, "  -nfa,     --no-flash-attn [%-7s] disable flash attention during inference\n",       params.flash_attn ? "false" : "true");
++    fprintf(stderr, "  -j,       --json          [%-7s] emit NDJSON on stdout (sample-based timing)\n",     params.json_output ? "true" : "false");
++    fprintf(stderr, "            --pcm-stdin     [%-7s] read f32le mono 16kHz PCM from stdin (no SDL)\n",   params.pcm_stdin ? "true" : "false");
+     fprintf(stderr, "\n");
+ }
+ 
+@@ -144,10 +199,23 @@
+ 
+     // init audio
+ 
+-    audio_async audio(params.length_ms);
+-    if (!audio.init(params.capture_id, WHISPER_SAMPLE_RATE)) {
+-        fprintf(stderr, "%s: audio.init() failed!\n", __func__);
+-        return 1;
++    audio_async audio_sdl (params.length_ms);
++    audio_stdin audio_pipe(params.length_ms);
++    audio_src   audio;
++
++    if (params.pcm_stdin) {
++        // SDL 을 아예 건드리지 않는다 — 마이크 권한도 캡처 디바이스도 필요 없다
++        audio.pipe = &audio_pipe;
++        if (!audio_pipe.init(WHISPER_SAMPLE_RATE)) {
++            fprintf(stderr, "%s: audio_pipe.init() failed!\n", __func__);
++            return 1;
++        }
++    } else {
++        audio.sdl = &audio_sdl;
++        if (!audio_sdl.init(params.capture_id, WHISPER_SAMPLE_RATE)) {
++            fprintf(stderr, "%s: audio.init() failed!\n", __func__);
++            return 1;
++        }
+     }
+ 
+     audio.resume();
+@@ -174,6 +242,10 @@
+     std::vector<float> pcmf32_old;
+     std::vector<float> pcmf32_new(n_samples_30s, 0.0f);
+ 
++    // 이번 추론에 넣은 오디오의 끝 위치 (스트림 시작 이후 누적 샘플 수).
++    // 벽시계가 아니라 오디오 클럭이므로 드리프트가 없다 — meeting-app PLAN.md §4-0-1
++    uint64_t window_end_sample = 0;
++
+     std::vector<whisper_token> prompt_tokens;
+ 
+     // print some info about the processing
+@@ -230,7 +302,12 @@
+ 
+         wavWriter.open(filename, WHISPER_SAMPLE_RATE, 16, 1);
+     }
+-    printf("[Start speaking]\n");
++    if (params.json_output) {
++        printf("{\"type\":\"ready\",\"sample_rate\":%d,\"mode\":\"%s\",\"input\":\"%s\"}\n",
++               WHISPER_SAMPLE_RATE, use_vad ? "vad" : "sliding", params.pcm_stdin ? "stdin" : "sdl");
++    } else {
++        printf("[Start speaking]\n");
++    }
+     fflush(stdout);
+ 
+     auto t_last  = std::chrono::high_resolution_clock::now();
+@@ -242,7 +319,10 @@
+             wavWriter.write(pcmf32_new.data(), pcmf32_new.size());
+         }
+         // handle Ctrl + C
+-        is_running = sdl_poll_events();
++        // pcm-stdin 모드에서는 SDL 이 초기화돼 있지 않다. stdin 이 닫히면 종료한다.
++        // (닫히는 시점의 버퍼 잔량은 버린다 — 실시간 전사는 보조 증거이고,
++        //  회의 전체는 정밀 STT 가 WAV 전체를 다시 훑는다)
++        is_running = params.pcm_stdin ? !audio.eof() : sdl_poll_events();
+ 
+         if (!is_running) {
+             break;
+@@ -253,11 +333,11 @@
+         if (!use_vad) {
+             while (true) {
+                 // handle Ctrl + C
+-                is_running = sdl_poll_events();
++                is_running = params.pcm_stdin ? !audio.eof() : sdl_poll_events();
+                 if (!is_running) {
+                     break;
+                 }
+-                audio.get(params.step_ms, pcmf32_new);
++                audio.get(params.step_ms, pcmf32_new, &window_end_sample);
+ 
+                 if ((int) pcmf32_new.size() > 2*n_samples_step) {
+                     fprintf(stderr, "\n\n%s: WARNING: cannot process audio fast enough, dropping audio ...\n\n", __func__);
+@@ -302,7 +382,7 @@
+             audio.get(2000, pcmf32_new);
+ 
+             if (::vad_simple(pcmf32_new, WHISPER_SAMPLE_RATE, 1000, params.vad_thold, params.freq_thold, false)) {
+-                audio.get(params.length_ms, pcmf32);
++                audio.get(params.length_ms, pcmf32, &window_end_sample);
+             } else {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+ 
+@@ -344,7 +424,55 @@
+             }
+ 
+             // print result;
+-            {
++            if (params.json_output) {
++                // NDJSON: 한 줄 = 윈도우 하나. 시간은 전부 샘플 단위.
++                const uint64_t t_end   = window_end_sample;
++                const uint64_t t_start = t_end >= pcmf32.size() ? t_end - pcmf32.size() : 0;
++
++                const int n_segments = whisper_full_n_segments(ctx);
++
++                std::string line = "{\"type\":\"window\",\"iter\":" + std::to_string(n_iter)
++                    + ",\"mode\":\"" + (use_vad ? "vad" : "sliding") + "\""
++                    + ",\"t_start_sample\":" + std::to_string(t_start)
++                    + ",\"t_end_sample\":"   + std::to_string(t_end)
++                    + ",\"segments\":[";
++
++                for (int i = 0; i < n_segments; ++i) {
++                    const char * text = whisper_full_get_segment_text(ctx, i);
++
++                    // whisper 의 세그먼트 t0/t1 은 10ms 단위이고 **이번 chunk 기준 상대**다.
++                    // 10ms × 16 samples/ms = 160 samples
++                    const int64_t t0 = whisper_full_get_segment_t0(ctx, i);
++                    const int64_t t1 = whisper_full_get_segment_t1(ctx, i);
++
++                    // whisper 는 입력을 30초로 패딩하므로 t1 이 실제 오디오 끝을 넘어설 수 있다
++                    // (single_segment 모드에서는 항상 30초로 나온다). 실제 윈도우로 자른다.
++                    uint64_t s0 = t_start + (uint64_t)(t0 * 160);
++                    uint64_t s1 = t_start + (uint64_t)(t1 * 160);
++                    if (s0 > t_end) { s0 = t_end; }
++                    if (s1 > t_end) { s1 = t_end; }
++
++                    if (i > 0) {
++                        line += ",";
++                    }
++                    line += "{\"t0_sample\":" + std::to_string(s0)
++                          + ",\"t1_sample\":" + std::to_string(s1)
++                          + ",\"text\":\"" + json_escape(text ? text : "") + "\"";
++                    if (whisper_full_get_segment_speaker_turn_next(ctx, i)) {
++                        line += ",\"speaker_turn\":true";
++                    }
++                    line += "}";
++                }
++
++                line += "]}\n";
++
++                printf("%s", line.c_str());
++                fflush(stdout);
++
++                if (params.fname_out.length() > 0) {
++                    fout << line;
++                }
++            } else {
+                 if (!use_vad) {
+                     printf("\33[2K\r");
+ 
+@@ -406,7 +534,9 @@
+             ++n_iter;
+ 
+             if (!use_vad && (n_iter % n_new_line) == 0) {
+-                printf("\n");
++                if (!params.json_output) {
++                    printf("\n");  // NDJSON 은 한 줄 = 한 이벤트다. 장식용 개행을 넣지 않는다
++                }
+ 
+                 // keep part of the audio for next iteration to try to mitigate word boundary issues
+                 pcmf32_old = std::vector<float>(pcmf32.end() - n_samples_keep, pcmf32.end());
+--- a/examples/common-sdl.h
++++ b/examples/common-sdl.h
+@@ -29,8 +29,12 @@
+     void callback(uint8_t * stream, int len);
+ 
+     // get audio data from the circular buffer
+-    void get(int ms, std::vector<float> & audio);
++    // end_sample: 이 시점까지 캡처된 누적 샘플 수 (락 안에서 스냅샷) — meeting-app PLAN.md §2-8 경로 2
++    void get(int ms, std::vector<float> & audio, uint64_t * end_sample = nullptr);
+ 
++    // 시작 이후 캡처된 총 샘플 수. 벽시계가 아니라 오디오 클럭이므로 드리프트가 없다
++    uint64_t total_in() const { return m_total_in.load(); }
++
+ private:
+     SDL_AudioDeviceID m_dev_id_in = 0;
+ 
+@@ -40,9 +44,10 @@
+     std::atomic_bool m_running;
+     std::mutex       m_mutex;
+ 
+-    std::vector<float> m_audio;
+-    size_t             m_audio_pos = 0;
+-    size_t             m_audio_len = 0;
++    std::vector<float>    m_audio;
++    size_t                m_audio_pos = 0;
++    size_t                m_audio_len = 0;
++    std::atomic<uint64_t> m_total_in{0};
+ };
+ 
+ // Return false if need to quit
+--- a/examples/common-sdl.cpp
++++ b/examples/common-sdl.cpp
+@@ -164,10 +164,11 @@
+         }
+         m_audio_pos = (m_audio_pos + n_samples) % m_audio.size();
+         m_audio_len = std::min(m_audio_len + n_samples, m_audio.size());
++        m_total_in += n_samples;
+     }
+ }
+ 
+-void audio_async::get(int ms, std::vector<float> & result) {
++void audio_async::get(int ms, std::vector<float> & result, uint64_t * end_sample) {
+     if (!m_dev_id_in) {
+         fprintf(stderr, "%s: no audio device to get audio from!\n", __func__);
+         return;
+@@ -207,6 +208,10 @@
+         } else {
+             memcpy(result.data(), &m_audio[s0], n_samples * sizeof(float));
+         }
++
++        if (end_sample) {
++            *end_sample = m_total_in;
++        }
+     }
+ }
+ 
+--- /dev/null
++++ b/examples/stream/audio-stdin.h

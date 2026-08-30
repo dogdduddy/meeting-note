@@ -18,7 +18,7 @@ const STREAM_MODEL = "models/ggml-small.bin";
 const CLI_MODEL = "models/ggml-large-v3-turbo-q5_0.bin";
 
 // readiness: SLA 초과는 "느림" 경고, hard timeout 초과는 "실패" (§7 Phase 1-4)
-const READY_SLA_MS = 20000;
+const READY_SLA_MS = 5000;   // small 실측 1초 (PLAN.md §2-10). 여유 5배
 const READY_HARD_TIMEOUT_MS = 120000;
 const MEETINGS_DIR = "meetings";
 
