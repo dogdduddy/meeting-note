@@ -244,6 +244,17 @@ button {
   font-size: 13px; color: #fca5a5; display: none;
 }
 .error-banner.visible { display: block; }
+.warn-banner {
+  display: none;
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(234, 179, 8, 0.12);
+  border: 1px solid rgba(234, 179, 8, 0.4);
+  color: #a16207;
+  font-size: 13px;
+}
+.warn-banner.visible { display: block; }
 
 .history-section { margin-top: 32px; }
 .history-toggle { text-align: center; }
@@ -279,6 +290,7 @@ button {
   </header>
 
   <div class="error-banner" id="errorBanner"></div>
+  <div class="warn-banner" id="warnBanner"></div>
 
   <div class="recording-setup">
     <div class="mode-toggle">
@@ -422,7 +434,17 @@ function connectWS() {
         updateRecordingStatus(data);
         break;
       case "recording-error":
-        showError(data.message);
+        // 서버가 severity 를 보낸다. 경고를 오류 배너로 띄우면 readiness 도달 후에도 남는다.
+        if (data.severity === "warn") {
+          showWarning(data.message);
+        } else {
+          showError(data.message);
+        }
+        break;
+      case "stt-ready":
+        // 준비가 끝났으므로 "느림" 경고를 해제한다
+        hideWarning();
+        console.log(`[server] 실시간 STT 준비 완료 (${(data.elapsedMs / 1000).toFixed(1)}초${data.cpu ? ", CPU" : ""})`);
         break;
       case "transcribing":
         handleTranscribing(data);
@@ -905,6 +927,8 @@ function updateTimer() {
 }
 function showError(msg) { const b = document.getElementById("errorBanner"); b.textContent = msg; b.classList.add("visible"); }
 function hideError() { document.getElementById("errorBanner").classList.remove("visible"); }
+function showWarning(msg) { const b = document.getElementById("warnBanner"); b.textContent = msg; b.classList.add("visible"); }
+function hideWarning() { document.getElementById("warnBanner").classList.remove("visible"); }
 function escapeHtml(str) { const d = document.createElement("div"); d.textContent = str; return d.innerHTML; }
 
 fetch("/api/status").then(r => r.json()).then(data => {

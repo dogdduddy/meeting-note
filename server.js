@@ -110,9 +110,21 @@ function broadcast(type, data) {
 }
 
 // ─── whisper-stream 실시간 STT ──────────────────────
-function startWhisperStream() {
+function startWhisperStream(opts = {}) {
+  const forceCpu = !!opts.forceCpu;
+
   if (!fs.existsSync(WHISPER_STREAM)) {
     console.log("[System] whisper-stream 바이너리 없음 — 실시간 STT 건너뜀");
+    return;
+  }
+  // 모델 검사도 여기서 한다. 호출부에서만 검사하면 "건너뛴다"고 로그를 남기고도
+  // 이 함수가 그대로 실행돼 모델 초기화 실패로 중복 오류가 난다.
+  if (!fs.existsSync(STREAM_MODEL)) {
+    console.log(`[System] 실시간 STT 모델 없음 (${STREAM_MODEL}) — 실시간 STT 건너뜀`);
+    broadcast("recording-error", {
+      message: `실시간 STT 모델이 없어 실시간 전사를 건너뜁니다 (${STREAM_MODEL}). 정밀 STT는 정상 동작합니다.`,
+      severity: "warn",
+    });
     return;
   }
 
@@ -130,8 +142,11 @@ function startWhisperStream() {
     "-vth", "0.6",
     "--keep", "200",
   ];
+  if (forceCpu) {
+    args.push("-ng"); // GPU 초기화 실패 후 재시도 (§ readiness 폴백)
+  }
 
-  console.log(`[System] whisper-stream 시작 (model: ${STREAM_MODEL})`);
+  console.log(`[System] whisper-stream 시작 (model: ${STREAM_MODEL}${forceCpu ? ", CPU 폴백" : ""})`);
 
   whisperStreamProc = spawn(WHISPER_STREAM, args, { cwd: __dirname });
 
@@ -175,7 +190,8 @@ function startWhisperStream() {
       clearTimers();
       const elapsed = Date.now() - spawnedAt;
       console.log(`[System] whisper-stream readiness ${elapsed}ms (SLA ${READY_SLA_MS}ms)`);
-      broadcast("log", { message: `실시간 STT 준비 완료 (${(elapsed / 1000).toFixed(1)}초)` });
+      // 전용 이벤트 — UI 가 "준비 느림" 경고를 해제하는 신호로 쓴다
+      broadcast("stt-ready", { elapsedMs: elapsed, cpu: forceCpu });
     }
 
     buffer += raw;
@@ -219,14 +235,26 @@ function startWhisperStream() {
     clearTimers();
     const alive = Date.now() - spawnedAt;
     console.log(`[System] whisper-stream 종료 (code: ${code}, 생존 ${alive}ms, readiness ${ready ? "도달" : "미도달"})`);
+    whisperStreamProc = null;
+
     // code 0 이어도 readiness 전에 죽었으면 실패다 (§2-1의 교훈)
     if (!ready && isRecording && !isPaused) {
-      broadcast("recording-error", {
-        message: `실시간 STT가 준비 전에 종료됐습니다 (code ${code}, ${alive}ms) — stderr 로그를 확인하세요`,
-        severity: "error",
-      });
+      if (!forceCpu) {
+        // GPU 초기화 실패로 죽는 경우가 보고된 적이 있다(재현되지 않음).
+        // 원인을 특정하지 않고, readiness 전 종료면 CPU 로 한 번만 재시도한다.
+        console.log("[System] readiness 전 종료 — CPU(-ng)로 1회 재시도");
+        broadcast("recording-error", {
+          message: "실시간 STT가 준비 전에 종료돼 CPU 모드로 재시도합니다",
+          severity: "warn",
+        });
+        startWhisperStream({ forceCpu: true });
+      } else {
+        broadcast("recording-error", {
+          message: `실시간 STT가 CPU 재시도에서도 준비 전에 종료됐습니다 (code ${code}, ${alive}ms) — stderr 로그를 확인하세요`,
+          severity: "error",
+        });
+      }
     }
-    whisperStreamProc = null;
   });
 
   whisperStreamProc.on("error", (err) => {
@@ -521,10 +549,7 @@ app.post("/api/start", (req, res) => {
   if (!fs.existsSync(CLI_MODEL)) {
     return res.status(500).json({ error: `정밀 STT 모델을 찾을 수 없습니다: ${CLI_MODEL}` });
   }
-  if (!fs.existsSync(STREAM_MODEL)) {
-    // 실시간 STT 없이도 정밀 STT 는 돌아가므로 중단하지 않고 경고만 한다
-    console.log(`[System] 경고: 실시간 STT 모델 없음 (${STREAM_MODEL}) — 실시간 전사 건너뜀`);
-  }
+  // 실시간 STT 모델 검사는 startWhisperStream 안에서 한다 (건너뛰기까지 그 안에서 처리)
 
   if (!isPaused) {
     // 새 세션
