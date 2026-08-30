@@ -228,9 +228,38 @@ t("evaluatePart 도 신호 지표 누락을 거부 (이중 방어)", () => {
   assert.ok(v.reasons.some((r) => r.includes("signal_rms")), v.reasons.join(" / "));
 });
 
+const LEVEL_OK = {
+  type: "level", written_samples: 48000,
+  signal_nonzero_samples: 0, signal_nonfinite_samples: 0, signal_peak_abs: 0, signal_rms: 0,
+  interval_written_samples: 16000, interval_nonzero_samples: 0,
+  interval_nonfinite_samples: 0, interval_peak_abs: 0, interval_rms: 0,
+};
+
 t("level 이벤트 파싱", () => {
-  const p = parseAll('{"type":"level","written_samples":48000,"signal_nonzero_samples":0,"signal_peak_abs":0,"signal_rms":0}\n');
-  assert.strictEqual(p.parseErrors.length, 0);
+  const p = parseAll(JSON.stringify(LEVEL_OK) + "\n");
+  assert.strictEqual(p.parseErrors.length, 0, JSON.stringify(p.parseErrors));
+});
+
+t("level 필수 필드 누락 거부", () => {
+  const { signal_rms, ...bad } = LEVEL_OK;
+  const p = parseAll(JSON.stringify(bad) + "\n");
+  assert.ok(p.parseErrors.some((e) => e.reason.includes("signal_rms")), JSON.stringify(p.parseErrors));
+});
+
+t("level 의 음수 peak 거부", () => {
+  const p = parseAll(JSON.stringify({ ...LEVEL_OK, signal_peak_abs: -1 }) + "\n");
+  assert.ok(p.parseErrors.some((e) => e.reason.includes("signal_peak_abs")));
+});
+
+t("level written 비단조 거부", () => {
+  const p = parseAll(JSON.stringify(LEVEL_OK) + "\n" +
+                     JSON.stringify({ ...LEVEL_OK, written_samples: 100 }) + "\n");
+  assert.ok(p.parseErrors.some((e) => e.reason === "level-written-not-monotonic"));
+});
+
+t("level interval 합이 interval written 초과 시 거부", () => {
+  const p = parseAll(JSON.stringify({ ...LEVEL_OK, interval_nonzero_samples: 99999 }) + "\n");
+  assert.ok(p.parseErrors.some((e) => e.reason === "level-interval-exceeds-written"));
 });
 
 console.log("\n[3] part offset 누적");
@@ -291,6 +320,10 @@ console.log("\n[4] f32 → WAV 변환");
     assert.ok(/state === "restored"/.test(html) && /hideMicError\(\)/.test(html), "회복 경로 없음");
     // 일반 hideError 로 mic 배너를 지우지 않아야 한다
     assert.ok(!/case "mic-signal"[\s\S]{0,200}hideError\(\)/.test(html), "mic 회복이 일반 오류까지 숨긴다");
+    // 새 회의 시작 시 이전 회의의 mic 배너를 초기화해야 한다
+    const startFn = html.slice(html.indexOf("async function startRecording()"));
+    assert.ok(/hideMicError\(\)/.test(startFn.slice(0, 400)),
+      "startRecording() 이 hideMicError() 를 호출하지 않는다 — 이전 회의 mic 오류가 남는다");
   });
 
   await ta("case \"status\" 가 하나뿐이다 (두 번째는 도달 불가)", async () => {

@@ -5,7 +5,7 @@
  #include "common-whisper.h"
  #include "whisper.h"
 +#include "audio-stdin.h"
- 
+
  #include <chrono>
 +#include <csignal>
 +#include <cstdlib>
@@ -15,7 +15,7 @@
 +#include <mutex>
  #include <thread>
  #include <vector>
- 
+
 +// SIGTERM/SIGINT 정상 종료 — 서버가 SIGTERM 을 보낸다.
 +// 핸들러는 signal-safe 하게 플래그만 세우고, 정리는 메인 루프가 빠져나온 뒤에 한다.
 +// (핸들러가 없으면 소멸자·writer drain·fclose 가 실행되지 않아 마지막 버퍼가 유실된다)
@@ -93,7 +93,7 @@
 +    bool json_output   = false; // NDJSON 출력 (meeting-app)
 +    bool pcm_stdin     = false; // stdin 에서 PCM 입력 (meeting-app)
 +    std::string pcm_out;        // 캡처 원본 PCM 기록 경로 (meeting-app)
- 
+
      std::string language  = "en";
      std::string model     = "models/ggml-base.en.bin";
 @@ -75,6 +149,9 @@
@@ -103,7 +103,7 @@
 +        else if (arg == "-j"    || arg == "--json")          { params.json_output   = true; }
 +        else if (                  arg == "--pcm-stdin")     { params.pcm_stdin     = true; }
 +        else if (                  arg == "--pcm-out")       { params.pcm_out       = argv[++i]; }
- 
+
          else {
              fprintf(stderr, "error: unknown argument: %s\n", arg.c_str());
 @@ -114,6 +191,9 @@
@@ -115,16 +115,16 @@
 +    fprintf(stderr, "            --pcm-out FNAME [%-7s] write captured PCM (f32le) from the capture callback\n", params.pcm_out.empty() ? "none" : params.pcm_out.c_str());
      fprintf(stderr, "\n");
  }
- 
+
 @@ -142,15 +222,33 @@
      params.no_context    |= use_vad;
      params.max_tokens     = 0;
- 
+
 +    std::signal(SIGTERM, stream_signal_handler);
 +    std::signal(SIGINT,  stream_signal_handler);
 +
      // init audio
- 
+
 -    audio_async audio(params.length_ms);
 -    if (!audio.init(params.capture_id, WHISPER_SAMPLE_RATE)) {
 -        fprintf(stderr, "%s: audio.init() failed!\n", __func__);
@@ -147,18 +147,18 @@
 +            return 1;
 +        }
      }
- 
+
 -    audio.resume();
 +    // **캡처는 여기서 시작하지 않는다.** 모델 초기화가 끝난 뒤에 시작한다 —
 +    // 초기화가 실패하면 PCM 파일을 아예 만들지 않기 위해서다.
 +    // (실패한 시도가 파일을 만들고 재시도가 그것을 덮어쓰면 앞부분이 유실된다)
- 
+
      // whisper init
      if (params.language != "auto" && whisper_lang_id(params.language.c_str()) == -1){
 @@ -170,10 +268,39 @@
          return 2;
      }
- 
+
 +    // 모델 로딩 중에 종료 요청이 왔으면 파일을 만들지도, 캡처를 시작하지도 않는다.
 +    // (로딩이 수십 초 걸릴 수 있고, 그 사이 서버가 SIGTERM 을 보낼 수 있다)
 +    if (g_stop_requested) {
@@ -187,16 +187,16 @@
      std::vector<float> pcmf32    (n_samples_30s, 0.0f);
      std::vector<float> pcmf32_old;
      std::vector<float> pcmf32_new(n_samples_30s, 0.0f);
- 
+
 +    // 이번 추론에 넣은 오디오의 끝 위치 (스트림 시작 이후 누적 샘플 수).
 +    // 벽시계가 아니라 오디오 클럭이므로 드리프트가 없다 — meeting-app PLAN.md §4-0-1
 +    uint64_t window_end_sample = 0;
 +
      std::vector<whisper_token> prompt_tokens;
- 
+
      // print some info about the processing
-@@ -230,9 +357,39 @@
- 
+@@ -230,9 +357,44 @@
+
          wavWriter.open(filename, WHISPER_SAMPLE_RATE, 16, 1);
      }
 -    printf("[Start speaking]\n");
@@ -210,7 +210,7 @@
 +        printf("[Start speaking]\n");
 +        fflush(stdout);
 +    }
- 
+
 +    // ── 1초 간격 level reporter ──
 +    // 추론 루프 안에서 내면 --step 3000 기준 3초+추론지연 간격이 된다.
 +    // "3초 내 무신호 경고" 를 보장하려면 별도 스레드가 필요하다.
@@ -222,13 +222,18 @@
 +            while (level_run.load()) {
 +                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 +                if (!level_run.load()) break;
-+                const auto m = audio.sdl->signal_snapshot();
-+                char buf[320];
++                const auto iv = audio.sdl->interval_snapshot_and_reset();
++                const auto m  = audio.sdl->signal_snapshot();
++                char buf[560];
 +                snprintf(buf, sizeof(buf),
 +                         "{\"type\":\"level\",\"written_samples\":%llu,\"signal_nonzero_samples\":%llu,"
-+                         "\"signal_nonfinite_samples\":%llu,\"signal_peak_abs\":%.8f,\"signal_rms\":%.8f}\n",
++                         "\"signal_nonfinite_samples\":%llu,\"signal_peak_abs\":%.8f,\"signal_rms\":%.8f,"
++                         "\"interval_written_samples\":%llu,\"interval_nonzero_samples\":%llu,"
++                         "\"interval_nonfinite_samples\":%llu,\"interval_peak_abs\":%.8f,\"interval_rms\":%.8f}\n",
 +                         (unsigned long long) m.written, (unsigned long long) m.nonzero,
-+                         (unsigned long long) m.nonfinite, m.peak, m.rms);
++                         (unsigned long long) m.nonfinite, m.peak, m.rms,
++                         (unsigned long long) iv.written, (unsigned long long) iv.nonzero,
++                         (unsigned long long) iv.nonfinite, iv.peak, iv.rms);
 +                emit_json(buf);
 +            }
 +        });
@@ -236,8 +241,8 @@
 +
      auto t_last  = std::chrono::high_resolution_clock::now();
      const auto t_start = t_last;
- 
-@@ -242,7 +399,10 @@
+
+@@ -242,7 +404,10 @@
              wavWriter.write(pcmf32_new.data(), pcmf32_new.size());
          }
          // handle Ctrl + C
@@ -246,10 +251,10 @@
 +        // (닫히는 시점의 버퍼 잔량은 버린다 — 실시간 전사는 보조 증거이고,
 +        //  회의 전체는 정밀 STT 가 WAV 전체를 다시 훑는다)
 +        is_running = (params.pcm_stdin ? !audio.eof() : sdl_poll_events()) && !g_stop_requested;
- 
+
          if (!is_running) {
              break;
-@@ -253,11 +413,11 @@
+@@ -253,11 +418,11 @@
          if (!use_vad) {
              while (true) {
                  // handle Ctrl + C
@@ -260,21 +265,21 @@
                  }
 -                audio.get(params.step_ms, pcmf32_new);
 +                audio.get(params.step_ms, pcmf32_new, &window_end_sample);
- 
+
                  if ((int) pcmf32_new.size() > 2*n_samples_step) {
                      fprintf(stderr, "\n\n%s: WARNING: cannot process audio fast enough, dropping audio ...\n\n", __func__);
-@@ -302,7 +462,7 @@
+@@ -302,7 +467,7 @@
              audio.get(2000, pcmf32_new);
- 
+
              if (::vad_simple(pcmf32_new, WHISPER_SAMPLE_RATE, 1000, params.vad_thold, params.freq_thold, false)) {
 -                audio.get(params.length_ms, pcmf32);
 +                audio.get(params.length_ms, pcmf32, &window_end_sample);
              } else {
                  std::this_thread::sleep_for(std::chrono::milliseconds(100));
- 
-@@ -344,7 +504,54 @@
+
+@@ -344,7 +509,54 @@
              }
- 
+
              // print result;
 -            {
 +            if (params.json_output) {
@@ -327,28 +332,28 @@
 +            } else {
                  if (!use_vad) {
                      printf("\33[2K\r");
- 
-@@ -406,7 +613,9 @@
+
+@@ -406,7 +618,9 @@
              ++n_iter;
- 
+
              if (!use_vad && (n_iter % n_new_line) == 0) {
 -                printf("\n");
 +                if (!params.json_output) {
 +                    printf("\n");  // NDJSON 은 한 줄 = 한 이벤트다. 장식용 개행을 넣지 않는다
 +                }
- 
+
                  // keep part of the audio for next iteration to try to mitigate word boundary issues
                  pcmf32_old = std::vector<float>(pcmf32.end() - n_samples_keep, pcmf32.end());
-@@ -428,10 +637,61 @@
+@@ -428,10 +642,61 @@
          }
      }
- 
+
 +    // ── 정상 종료 순서 (meeting-app PLAN.md §4-0) ──
 +    // 1) SDL 캡처 정지 → 콜백이 더 이상 큐에 넣지 않는다
 +    // 2) writer 큐 drain + join + fflush/fclose
 +    // 3) 샘플 통계 출력 — 서버가 이 값으로 녹음 채택 여부를 판정한다
      audio.pause();
- 
+
 +    // level reporter 를 먼저 내린다 (stop_pcm_out 이 지표를 확정하기 전에)
 +    if (level_reporter.joinable()) {
 +        level_run = false;
@@ -398,7 +403,7 @@
 +
      whisper_print_timings(ctx);
      whisper_free(ctx);
- 
+
 -    return 0;
 +    return pcm_ok ? 0 : 7;  // 7 = 녹음 원본을 신뢰할 수 없음
  }
@@ -406,7 +411,7 @@
 +++ b/examples/common-sdl.h
 @@ -4,7 +4,11 @@
  #include <SDL_audio.h>
- 
+
  #include <atomic>
 +#include <cmath>
 +#include <condition_variable>
@@ -415,15 +420,15 @@
 +#include <thread>
  #include <vector>
  #include <mutex>
- 
-@@ -29,8 +33,58 @@
+
+@@ -29,8 +33,73 @@
      void callback(uint8_t * stream, int len);
- 
+
      // get audio data from the circular buffer
 -    void get(int ms, std::vector<float> & audio);
 +    // end_sample: 이 시점까지 캡처된 누적 샘플 수 (락 안에서 스냅샷) — meeting-app PLAN.md §2-8 경로 2
 +    void get(int ms, std::vector<float> & audio, uint64_t * end_sample = nullptr);
- 
+
 +    // 시작 이후 캡처된 총 샘플 수. 벽시계가 아니라 오디오 클럭이므로 드리프트가 없다
 +    uint64_t total_in() const { return m_total_in.load(); }
 +
@@ -462,6 +467,21 @@
 +        uint64_t nonzero = 0, nonfinite = 0, written = 0;
 +        double   peak = 0.0, rms = 0.0;
 +    };
++    // 1초 구간 지표. 누적값만으로는 **녹음 도중 신호가 끊긴 것**을 알 수 없다
++    // (시작 직후 nonzero 가 하나라도 있으면 누적 nonzero > 0 이 계속 유지된다).
++    signal_metrics interval_snapshot_and_reset() {
++        std::lock_guard<std::mutex> lock(m_metric_mutex);
++        signal_metrics m;
++        m.nonzero   = m_iv_nonzero;
++        m.nonfinite = m_iv_nonfinite;
++        m.written   = m_iv_counted;
++        m.peak      = m_iv_peak;
++        m.rms       = m_iv_counted ? std::sqrt(m_iv_sumsq / (double) m_iv_counted) : 0.0;
++        m_iv_nonzero = m_iv_nonfinite = m_iv_counted = 0;
++        m_iv_peak = m_iv_sumsq = 0.0;
++        return m;
++    }
++
 +    signal_metrics signal_snapshot() const {
 +        std::lock_guard<std::mutex> lock(m_metric_mutex);
 +        signal_metrics m;
@@ -475,11 +495,11 @@
 +
  private:
      SDL_AudioDeviceID m_dev_id_in = 0;
- 
-@@ -40,9 +94,43 @@
+
+@@ -40,9 +109,49 @@
      std::atomic_bool m_running;
      std::mutex       m_mutex;
- 
+
 -    std::vector<float> m_audio;
 -    size_t             m_audio_pos = 0;
 -    size_t             m_audio_len = 0;
@@ -515,29 +535,35 @@
 +    uint64_t                m_sig_counted = 0;   // 실제로 기록에 성공한 샘플 수
 +    double                  m_sig_peak = 0.0;
 +    double                  m_sig_sumsq = 0.0;
++    // 구간 지표 (reporter 가 매초 가져가고 reset 한다)
++    uint64_t                m_iv_nonzero = 0;
++    uint64_t                m_iv_nonfinite = 0;
++    uint64_t                m_iv_counted = 0;
++    double                  m_iv_peak = 0.0;
++    double                  m_iv_sumsq = 0.0;
 +    std::atomic<uint64_t>   m_cb_max_ns{0};
 +    std::atomic<uint64_t>   m_cb_total_ns{0};
 +    std::atomic<uint64_t>   m_cb_count{0};
 +
 +    void writer_loop();
  };
- 
+
  // Return false if need to quit
 --- a/examples/common-sdl.cpp
 +++ b/examples/common-sdl.cpp
 @@ -1,5 +1,9 @@
  #include "common-sdl.h"
- 
+
 +#include <chrono>
 +#include <cmath>
 +#include <cstdlib>
 +
  #include <cstdio>
- 
+
  audio_async::audio_async(int len_ms) {
 @@ -9,9 +13,13 @@
  }
- 
+
  audio_async::~audio_async() {
 +    // 순서가 중요하다: 콜백이 살아 있는 동안 파일/큐를 정리하면 안 된다.
 +    // SDL 장치를 먼저 닫아 콜백을 확실히 멈춘 뒤 writer 를 정리한다.
@@ -547,31 +573,31 @@
      }
 +    stop_pcm_out();
  }
- 
+
  bool audio_async::init(int capture_id, int sample_rate) {
 @@ -89,14 +97,17 @@
          return false;
      }
- 
+
 -    SDL_PauseAudioDevice(m_dev_id_in, 0);
 -
 +    // m_running 을 먼저 세운다. 반대로 하면 장치 시작 직후의 첫 콜백들이
 +    // `if (!m_running) return;` 에 걸려 그냥 버려진다 (captured 에도 안 잡힌다).
      m_running = true;
- 
+
 +    SDL_PauseAudioDevice(m_dev_id_in, 0);
 +
      return true;
  }
- 
+
  bool audio_async::pause() {
 +    // 파일은 여기서 건드리지 않는다. 콜백이 아직 돌 수 있다 — stop_pcm_out() 이 담당한다.
      if (!m_dev_id_in) {
          fprintf(stderr, "%s: no audio device to pause!\n", __func__);
          return false;
-@@ -136,13 +147,217 @@
+@@ -136,13 +147,224 @@
  }
- 
+
  // callback to be called by SDL
 +bool audio_async::set_pcm_out(const char * path) {
 +    if (m_writer.joinable()) {
@@ -671,11 +697,18 @@
 +                sumsq += (double) v * (double) v;
 +            }
 +            std::lock_guard<std::mutex> lock(m_metric_mutex);
++            // 누적과 구간을 같은 임계 구역에서 함께 갱신한다
 +            m_sig_nonzero   += nz;
 +            m_sig_nonfinite += nf;
 +            m_sig_counted   += w;
 +            if (peak > m_sig_peak) m_sig_peak = peak;
 +            m_sig_sumsq += sumsq;
++
++            m_iv_nonzero   += nz;
++            m_iv_nonfinite += nf;
++            m_iv_counted   += w;
++            if (peak > m_iv_peak) m_iv_peak = peak;
++            m_iv_sumsq += sumsq;
 +        }
 +
 +        if (w != n || ferror(m_pcm_out)) {
@@ -747,10 +780,10 @@
      if (!m_running) {
          return;
      }
- 
+
 -    size_t n_samples = len / sizeof(float);
 +    const auto cb_t0 = std::chrono::steady_clock::now();
- 
+
 +    const size_t n_samples_in = len / sizeof(float);
 +
 +    m_captured += n_samples_in;
@@ -787,8 +820,8 @@
 +
      if (n_samples > m_audio.size()) {
          n_samples = m_audio.size();
- 
-@@ -164,10 +379,22 @@
+
+@@ -164,10 +386,22 @@
          }
          m_audio_pos = (m_audio_pos + n_samples) % m_audio.size();
          m_audio_len = std::min(m_audio_len + n_samples, m_audio.size());
@@ -806,13 +839,13 @@
 +    uint64_t prev = m_cb_max_ns.load(std::memory_order_relaxed);
 +    while (dt > prev && !m_cb_max_ns.compare_exchange_weak(prev, dt)) {}
  }
- 
+
 -void audio_async::get(int ms, std::vector<float> & result) {
 +void audio_async::get(int ms, std::vector<float> & result, uint64_t * end_sample) {
      if (!m_dev_id_in) {
          fprintf(stderr, "%s: no audio device to get audio from!\n", __func__);
          return;
-@@ -207,6 +434,10 @@
+@@ -207,6 +441,10 @@
          } else {
              memcpy(result.data(), &m_audio[s0], n_samples * sizeof(float));
          }
@@ -822,4 +855,4 @@
 +        }
      }
  }
- 
+

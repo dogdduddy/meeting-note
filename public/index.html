@@ -717,6 +717,7 @@ function setUIState(state) {
 
 async function startRecording() {
   lockControls();   // fetch 전에 즉시 잠근다
+  hideMicError();   // 이전 회의의 mic 오류가 새 회의까지 남지 않게 한다
   hideError();
   try {
     const res = await fetch("/api/start", {

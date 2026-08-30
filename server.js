@@ -309,24 +309,35 @@ function startAttempt(part, opts = {}) {
       onLevel: (lv) => {
         part.lastLevel = lv;
         broadcast("level", { part: part.index, ...lv });
-        // 3초가 넘도록 신호가 전혀 없으면 즉시 알린다.
-        // 회의가 끝난 뒤에 알게 되면 늦다.
-        // mic-signal 전용 상태로 알린다. 일반 오류 배너를 쓰면 회복돼도 지울 수 없고,
-        // hideError() 로 지우면 무관한 오류까지 숨긴다.
-        if (lv.written_samples >= 16000 * 3 && lv.signal_nonzero_samples === 0) {
-          if (!part.noSignalWarned) {
-            part.noSignalWarned = true;
-            console.error(`[System] part ${part.index} 마이크 입력 신호 없음`);
-            broadcast("mic-signal", {
-              state: "missing",
-              message: "마이크 입력 신호가 감지되지 않습니다. 마이크 권한과 입력 장치를 확인하세요.",
-            });
+
+        // **구간 지표로 판정한다.** 누적값만 보면 시작 직후 nonzero 가 하나라도 있으면
+        // 이후 29분이 digital zero 여도 영영 missing 이 되지 않는다.
+        const ivWritten = lv.interval_written_samples;
+        const ivNonzero = lv.interval_nonzero_samples;
+        if (typeof ivWritten !== "number" || typeof ivNonzero !== "number") return;
+
+        if (ivWritten > 0 && ivNonzero === 0) {
+          part.zeroRunSamples = (part.zeroRunSamples || 0) + ivWritten;
+        } else if (ivNonzero > 0) {
+          if (part.noSignalWarned) {
+            part.noSignalWarned = false;
+            const lost = part.zeroRunSamples || 0;
+            part.signalLoss = part.signalLoss || [];
+            part.signalLoss.push({ atSample: Math.max(0, lv.written_samples - lost), samples: lost });
+            console.log(`[System] part ${part.index} 마이크 신호 회복 (유실 ${(lost / 16000).toFixed(1)}초)`);
+            broadcast("mic-signal", { state: "restored" });
           }
-        } else if (lv.signal_nonzero_samples > 0 && part.noSignalWarned) {
-          // 사용자가 권한을 켜거나 말하기 시작한 경우 — 해제한다
-          part.noSignalWarned = false;
-          console.log(`[System] part ${part.index} 마이크 신호 회복 (peak ${lv.signal_peak_abs})`);
-          broadcast("mic-signal", { state: "restored" });
+          part.zeroRunSamples = 0;
+        }
+
+        // 연속 3초가 digital zero 면 알린다 (시작부터든 도중이든)
+        if ((part.zeroRunSamples || 0) >= 16000 * 3 && !part.noSignalWarned) {
+          part.noSignalWarned = true;
+          console.error(`[System] part ${part.index} 마이크 입력 신호 없음 (연속 ${(part.zeroRunSamples / 16000).toFixed(1)}초)`);
+          broadcast("mic-signal", {
+            state: "missing",
+            message: "마이크 입력 신호가 감지되지 않습니다. 마이크 권한과 입력 장치를 확인하세요.",
+          });
         }
       },
       onParseError: (e) => console.error(`[System] stdout 파싱 실패 (${e.reason}): ${e.line}`),
@@ -585,7 +596,21 @@ async function finishPart(part) {
     pcmPath: part.pcmPath,
   });
 
+  // 끝까지 신호가 없던 구간도 기록한다
+  if ((part.zeroRunSamples || 0) > 0) {
+    part.signalLoss = part.signalLoss || [];
+    part.signalLoss.push({
+      atSample: Math.max(0, (part.lastLevel ? part.lastLevel.written_samples : 0) - part.zeroRunSamples),
+      samples: part.zeroRunSamples,
+      openEnded: true,
+    });
+  }
+
   part.warnings = verdict.warnings || [];
+  if (part.signalLoss && part.signalLoss.length) {
+    const total = part.signalLoss.reduce((a, b) => a + b.samples, 0);
+    part.warnings.push(`녹음 중 신호 유실 ${part.signalLoss.length}구간 / 합계 ${(total / 16000).toFixed(1)}초`);
+  }
   for (const w of part.warnings) {
     console.log(`[System] part ${part.index} 경고: ${w}`);
     broadcast("recording-error", { message: `part ${part.index}: ${w}`, severity: "warn" });
@@ -981,6 +1006,7 @@ app.post("/api/stop", async (req, res) => {
         } : null,
         observationError: p.observationError || null,
         warnings: p.warnings || [],
+        signalLoss: p.signalLoss || [],
         signal: p.stats ? {
           nonzero_samples: p.stats.signal_nonzero_samples,
           nonfinite_samples: p.stats.signal_nonfinite_samples,

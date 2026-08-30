@@ -432,6 +432,25 @@ async function t(name, envOrFn, maybeFn) {
       await waitState("idle");
     });
 
+  await t("녹음 도중 신호 유실 → missing 후 restored, report 에 구간 기록",
+    { FAKE_LEVEL_PATTERN: "1,1,0,0,0,0,1,1", FAKE_SAMPLES: "80000" }, async (srv) => {
+      const r = await req("/api/start", "POST", {});
+      assert.strictEqual(r.status, 200, r.raw);
+      const dir = r.body.meetingDir;
+      await sleep(1500);   // 패턴이 다 흐르도록
+      const stop = await req("/api/stop");
+      assert.strictEqual(stop.status, 200, `신호가 회복됐으므로 성공해야 한다: ${stop.raw}`);
+      await waitState("idle");
+
+      const rep = JSON.parse(fs.readFileSync(path.join(dir, "capture_report.json"), "utf-8"));
+      const p0 = rep.parts[0];
+      assert.strictEqual(p0.status, "accepted", "중간 유실은 hard reject 가 아니다");
+      assert.ok(p0.signalLoss && p0.signalLoss.length > 0, `유실 구간이 기록되지 않았다: ${JSON.stringify(p0.signalLoss)}`);
+      const lost = p0.signalLoss.reduce((a, b) => a + b.samples, 0);
+      assert.ok(lost >= 16000 * 3, `유실 샘플 ${lost} (3초 이상이어야 한다)`);
+      assert.ok((p0.warnings || []).some((w) => w.includes("신호 유실")), JSON.stringify(p0.warnings));
+    });
+
   const leftover = countFakeChildren();
   console.log(`\n테스트 종료 후 남은 fake 자식: ${leftover}`);
   if (leftover > 0) { console.error("  ❌ 고아 프로세스가 남았다"); fail++; }

@@ -725,6 +725,12 @@ readiness·콜백 지연·카운터 일치는 입력 신호와 무관하므로 �
 {"type":"level","written_samples":51200,"signal_nonzero_samples":0,"signal_peak_abs":0.0,"signal_rms":0.0}
 ```
 
+**누적 지표만으로는 녹음 도중 신호 유실을 못 잡는다.** 시작 직후 nonzero 가 하나라도 있으면
+누적 nonzero > 0 이 끝까지 유지되므로, 29분이 digital zero 여도 accepted 된다.
+→ `level` 에 **1초 구간 지표**(`interval_*`)를 함께 낸다. writer 가 누적과 구간을 같은 잠금 안에서
+갱신하고, reporter 가 매초 구간 snapshot 을 가져간 뒤 구간 값만 reset 한다.
+서버는 **연속 zero 구간의 샘플 수**를 누적해 3초를 넘으면 `missing`, 이후 nonzero 가 오면 `restored` 다.
+
 `level` 은 **전용 reporter 스레드**가 1초 간격으로 낸다. 추론 루프 안에서 내면
 `--step 3000` 기준 3초+추론 지연 간격이 되어 "3초 내 경고" 를 보장할 수 없다.
 모든 NDJSON 출력(ready/window/stats/level)은 **하나의 mutex 로 직렬화**한다 — 줄이 섞이면 안 된다.
@@ -740,6 +746,8 @@ readiness·콜백 지연·카운터 일치는 입력 신호와 무관하므로 �
 | `written_samples ≥ 3초` 이고 `signal_nonzero_samples === 0` | **rejected** (마이크 입력 없음) |
 | 3초 미만의 digital zero | 판정하지 않음 (우연히 0일 수 있다) |
 | stats 에 신호 지표가 **없음** | **rejected** — 구형 바이너리면 게이트가 조용히 우회된다 |
+| **녹음 중** 연속 3초 digital zero | `mic-signal: missing` 경고 + 유실 구간 기록. hard reject 는 아니다 |
+| 유실 후 신호 회복 | `mic-signal: restored` — mic 전용 배너만 해제한다 |
 | `nonzero + nonfinite > written` | **rejected** (지표 자체가 모순) |
 | `0 < peak < 0.001` | **경고만** (`low-signal`). hard reject 하지 않는다 |
 

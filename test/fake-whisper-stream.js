@@ -112,4 +112,32 @@ function emitStatsAndExit() {
 }
 
 
+// level 시퀀스 주입: "1"=신호 있음, "0"=digital zero.
+// 예) FAKE_LEVEL_PATTERN=1,0,0,0,0,1 → 신호 → 4초 zero → 신호
+const levelPattern = (process.env.FAKE_LEVEL_PATTERN || "").split(",").filter(Boolean);
+if (levelPattern.length) {
+  const IV = 16000;   // 구간당 1초 분량
+  let idx = 0, cumWritten = 0, cumNonzero = 0;
+  const timer = setInterval(() => {
+    if (idx >= levelPattern.length) { clearInterval(timer); return; }
+    const hasSignal = levelPattern[idx++] === "1";
+    const ivNonzero = hasSignal ? IV : 0;
+    cumWritten += IV;
+    cumNonzero += ivNonzero;
+    out({
+      type: "level",
+      written_samples: cumWritten,
+      signal_nonzero_samples: cumNonzero,
+      signal_nonfinite_samples: 0,
+      signal_peak_abs: cumNonzero ? 0.2 : 0,
+      signal_rms: cumNonzero ? 0.14 : 0,
+      interval_written_samples: IV,
+      interval_nonzero_samples: ivNonzero,
+      interval_nonfinite_samples: 0,
+      interval_peak_abs: hasSignal ? 0.2 : 0,
+      interval_rms: hasSignal ? 0.14 : 0,
+    });
+  }, 120);   // 테스트를 빠르게 하려고 실시간보다 압축한다
+}
+
 setInterval(() => {}, 1000);   // 살아있기
