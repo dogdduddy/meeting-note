@@ -264,7 +264,8 @@ upstream `stream.cpp`는 `use_vad = (n_samples_step <= 0)` 으로 모드를 정�
 | **B** | **`--step 0` VAD 모드로 전환** | 인자 1개. 대신 **지연·분절 품질을 실측 검증해야 함** | **채택 — Phase 2-1** |
 | C | 문장 타임스탬프 대신 **처리 샘플 카운터 기반 "가설 윈도우 시간"** 기록 | 정밀도 최하. 창 단위까지만 정렬 가능 | B·A 모두 실패 시 최후 수단 |
 
-> **⚠ 아래 판정은 §2-6·§2-7로 뒤집혔다. 재결정 대기 중 — §2-8 참조.**
+> **⚠ 아래 판정은 §2-6·§2-7로 뒤집혔고, §2-8에서 경로 2(재빌드)로 재결정됐다.**
+> 아래 표는 그 시점의 분석 기록이다. **현재 결론은 §2-9~§2-11과 §10 결정표를 본다.**
 > 외부 평가는 A를 1순위로 권했다. 그 판단은 **소스 트리가 있다는 가정** 위에서 옳다.
 > 그러나 이 환경에는 **소스 트리도 `CMakeCache.txt`도 없다**(§2-4).
 > A를 선행 조건으로 두면 clone·빌드가 끝날 때까지 **Phase 2가 통째로 막힌다.**
@@ -583,10 +584,48 @@ SDL 콜백 ──┬──► 링 버퍼 ──► 추론 (best-effort, 밀리�
 >
 > | # | 남은 검증 | 방법 |
 > |---|---|---|
-> | 7 | writer 를 인위적으로 느리게 해도 콜백이 블로킹되지 않음 | 느린 reader 를 붙인 FIFO 로 pcm-out |
-> | 8 | overflow / disk full / short write 주입 시 정상 녹음으로 채택하지 않음 | 큐 축소 빌드 + 소용량 볼륨 |
-> | 6 | 30분 녹음에서 `PCM 길이 / 활성 벽시계` 오차 ≤ 1% | 장시간 실측 |
+> | 6 | 30분 녹음에서 `PCM 길이 / 활성 벽시계` 오차 ≤ 1% | 서버 통합 후 end-to-end |
 > | 9~14 | part offset, CPU 폴백, SIGKILL 표시, fixture/replay, 파서 단위 테스트 | 서버 통합과 함께 |
+
+### 2-12. 장애 주입 검증 (2026-08-30) — 검증 7·8 통과
+
+**초판 큐는 lock-free 가 아니었다.** writer 가 16,384개를 원소 단위로(원소마다 `%`) 복사하는 동안
+`m_wq_mutex` 를 쥐고 있었고 콜백도 같은 mutex 를 기다렸다. 콜백은 notify 까지 잠금 안에서 했다.
+→ **writer 지연이 콜백을 막을 수 있었다.** (외부 평가 지적 — 타당했다)
+
+**lock-free SPSC 로 교체:** 인덱스를 단조 증가시키고 `head`(콜백만 쓰기)/`tail`(writer만 쓰기)을
+atomic 으로 공개한다. 콜백은 `용량 확인 → memcpy 최대 2회 → head release store → 카운터` 만 한다.
+**mutex 도 condition variable 도 쓰지 않는다.** writer 는 2ms backoff 로 poll 한다.
+
+**테스트 훅** (파일시스템 장애에 의존하지 않기 위해):
+`WHISPER_PCM_QUEUE_SEC`(큐 축소) · `WHISPER_PCM_FAIL_AFTER`(short write 주입)
+
+| 케이스 | captured | queued | written | overflow | write_error | exit | **cb_max** | cb_avg |
+|---|---|---|---|---|---|---|---|---|
+| A 정상 | 214,016 | = | = | false | false | 0 | **29.5µs** | 3.74µs |
+| B writer 영구 차단(FIFO) | 215,040 | = | 2,048 | false | true | **7** | **38.0µs** | 3.59µs |
+| C 큐 2초 → overflow | 221,184 | **32,768** | 0 | **true** | true | **7** | **329.5µs** | 3.76µs |
+| D short write 주입 | 221,184 | = | **80,000** | false | **true** | **7** | **100.3µs** | 3.96µs |
+
+> **검증 7 통과:** writer 가 **영구 차단된 상태(B)에서도 콜백 최대 38µs** 로, 정상(29.5µs)과 같은 자릿수다.
+> 콜백은 writer 를 기다리지 않는다.
+> **검증 8 통과:** 세 장애 모두 `ok=false` + `exit 7`. 그리고 **어디서 유실됐는지 구분된다** —
+> overflow 는 `captured > queued`, short write 는 `queued > written` 으로 나타난다.
+
+**추가로 발견해 고친 것 — drain 무한 대기:**
+sink 가 영구 블로킹되면 `stop_pcm_out()` 의 `join()` 이 돌아오지 않아 **프로세스가 종료되지 못했다**
+(테스트 B 최초 실행에서 실제로 멈췄다). → **5초 유예 시간**을 두고, 초과 시 `write_error` 로 표시하고
+스레드를 detach 한 뒤 통계만 남기고 `_Exit(7)` 한다 (writer 가 아직 쓰는 `FILE*` 를 다시 건드리지 않기 위해).
+
+**함께 고친 것:**
+
+| 항목 | 내용 |
+|---|---|
+| `resume()` 순서 | SDL unpause 전에 `m_running = true`. 반대면 **첫 콜백들이 버려진다** (captured 에도 안 잡힘) |
+| `resume()` 반환값 | 확인하지 않고 있었다 → 실패 시 `ready` 를 내지 않고 pcm-out 정리 후 종료 |
+| 모델 로딩 중 SIGTERM | 로딩 후 잠깐 캡처를 시작할 수 있었다 → 초기화 직후 종료 플래그 확인 |
+| `fflush`/`fclose` 실패 | `ok=false` 만 되고 `write_error` 는 false 로 남았다 → `m_werror` 도 세운다 |
+| 콜백 계측 | `cb_count` / `cb_max_us` / `cb_avg_us` 를 stats 에 포함 (위 표의 근거) |
 
 ---
 
@@ -1317,7 +1356,9 @@ LLM_DISABLE_THINKING=1                   # Qwen thinking 모드 차단
     JFK 재생에서 각 segment 의 `t0/t1` 은 해당 창 전체와 같았다. **이 정밀도로 §4-4 시간창 정렬이
     충분한지 fixture 로 검증해야 한다**
   - `meta.json` 에 사용 모드와 `step/length/keep` 을 기록한다
-- **2-2** `lib/stt.js`: **ANSI(`ESC[2K`) / CR / 패딩 공백 스트립** → 그 다음 필터
+- **2-2** `lib/stt.js`: **NDJSON 파서.** 줄 단위로 나눠 `JSON.parse`, `type` 으로 분기
+  (`ready` / `window` / `stats`). **ANSI/CR 스트립은 구현하지 않는다** — 제품은 항상 `--json` 을 켠다.
+  잘못된 JSON 한 줄이 스트림 파서 전체를 죽이지 않도록 parse error 는 따로 집계한다
   - **fixture 는 NDJSON 으로 만든다.** `--json` 을 항상 켜므로 ANSI/CR 파싱 경로는 제품에서 쓰지 않는다
   - **같은 PCM 을 `--pcm-stdin` 으로 실시간 속도 재생**해 sliding/VAD fixture 를 만든다.
     모드마다 마이크로 다시 녹음하지 않는다 — 입력이 동일해야 A/B 비교가 성립한다
@@ -1488,15 +1529,15 @@ LLM_DISABLE_THINKING=1                   # Qwen thinking 모드 차단
 | 5 | 기준본 | **`precise.jsonl`** (`precise.txt` 아님). raw 계층 절대 보존 | §3 산출물 계약 |
 | 6 | 완료 기준 | 길이 비율은 **안전장치**. 품질 기준은 **CER** | §1 |
 | 7 | Gemini 제거 시점 | **Phase 0에서 즉시 우회.** 되살릴 수 있는 설정·플래그를 두지 않는다 (함수 본체 삭제만 Phase 8) | Phase 0-1 |
-| 8 | **실시간 타임스탬프** | ~~`--step 0` VAD 우선~~ → **재결정 대기.** 소스 트리 발견(§2-6)과 save-audio 충돌(§2-7)로 전제가 바뀌었다. 경로 1/2/3 중 선택 — **권장 경로 2(재빌드)** | **§2-8 (미결)** |
+| 8 | **실시간 타임스탬프** | **해결됨 — 경로 2(재빌드).** `--json` 이 sliding·VAD 양쪽에 샘플 단위 윈도우 경계를 준다. 모드 선택은 #20 | §2-9~§2-11 |
 | 8b | **세그먼트 타임스탬프 기준** | **`chunk_relative` 확정** — 코드 확인. `절대 = 헤더 t0 + 세그먼트 t0` | §2-7, §3-1 |
 | 9 | **재조립 불변조건** | **커버리지 + 배타적 선택 + 폴백 항등성**으로 재정의. 2판 1번("기준 span 정확히 한 번 등장")은 **폐기** | §4-8 |
 | 10 | **품질 게이트** | **안전성 / 유효성 / 기능성 3분할.** `merged CER <= precise CER` 단독 게이트는 **폐기** | §5-1 |
 | 11 | **LLM 실행 예산** | 요청 200건 / 전체 5분 / 처리 비율 35% / `temperature 0` / thinking 차단 / **동시성 1로 시작** | §4-7 |
 | 12 | **Phase 순서** | 캡처 백엔드(3)를 데이터 계층(4)보다 앞으로. Phase 1 검증은 **프로세스 생존·readiness·raw stdout** | §7 |
 | 13 | **실시간 기록 계층** | **observation(원시) / canonical(안정화) 2계층.** `revision`은 **안정화기가 만든 canonical**의 revision이다. VAD 모드에는 "같은 윈도우 재출력"이 없다 | §3-1, Phase 2-3·2-4 |
-| 14 | **시간축 변환** | **파트별 affine 보정.** `scale = 실제 WAV 샘플 / (활성 녹음 ms × 16)`. 파트 종료 시 확정 → 보정본 재append | §4-0-1, Phase 3B-3 |
-| 15 | **두 게이트 분리** | **녹음 무결성(1%)** 과 **정렬 시간축(보정 후 2초)** 은 다른 질문이다. 30분 파트에서 1% = 18초 > 오버랩 ±10초 | §4-0-1 |
+| 14 | **시간축 변환** | **`--pcm-out` 통합 후 affine 불필요** (`scale = 1`) — 기록 PCM 과 샘플 카운터가 같은 콜백에서 나온다. **통합 전까지만** §4-0-1 유효 | §2-11, Phase 3 |
+| 15 | **두 게이트 분리** | 녹음 무결성과 정렬 시간축은 다른 질문이다. **단일 캡처 후 녹음 무결성 판정은 `captured==queued==written` + `file_size==written×4`** 로 대체된다 (1% 벽시계 비교보다 정밀) | §2-11 |
 | 16 | **후보 B** | **구현 완료(spike).** `--pcm-out`(캡처 콜백 → 큐 → writer thread) + `--pcm-stdin`. 3A/3B/3C 분할은 폐기 | §2-11, Phase 3 |
 | 20 | **실시간 STT 모드** | **기본 sliding**(`--step 3000 --length 8000 --keep 200`), VAD 는 실험 플래그. `--json` 이 두 모드 모두에 샘플 경계를 주므로 타임스탬프 때문에 VAD 를 고를 이유가 없어졌고, VAD 는 무음 환각률 100% | §2-10, Phase 2-1 |
 | 21 | **PCM 기록 위치** | **Drive 아닌 로컬 작업 디렉토리.** Drive 지연이 writer 를 막으면 큐가 찬다. 종료 후 회의 디렉토리로 이동 | Phase 3-1 |
@@ -1519,8 +1560,8 @@ LLM_DISABLE_THINKING=1                   # Qwen thinking 모드 차단
 | 12 | **writer 지연 시 콜백 논블로킹 / overflow·디스크부족 주입** | Phase 3-7 |
 | 13 | **sliding 창 정밀도로 §4-4 정렬이 충분한가** | Phase 2 fixture |
 | 5 | **VAD 모드 지연·누락 실측** (안 B 채택 여부) | Phase 2-1 |
-| 8 | **세그먼트 타임스탬프가 chunk 상대인가 절대인가** | Phase 2-1 게이트 b |
-| 9 | **파트별 `scale` 실측치와 잔여 오차 분포** | Phase 3A-5 |
+| 8 | ~~세그먼트 타임스탬프 기준~~ | **해소** — `chunk_relative` 확정 (§2-7) |
+| 9 | ~~파트별 `scale` 실측~~ | **해소** — 단일 캡처로 `scale = 1` (§2-11) |
 | 10 | **`small` 모델 readiness SLA** | Phase 1-5 |
 | 11 | 홀드아웃 6개 vs leave-one-out | Phase 5-4 |
 | 6 | **diff 라이브러리 확정** | Phase 6-0 |

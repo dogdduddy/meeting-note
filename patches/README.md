@@ -37,9 +37,48 @@ writer thread 가 파일에 쓴다. 콜백에서 `fwrite` 를 하면 디스크·
 종료 시 `{"type":"stats", ...}` 로 출력하고, **셋이 같고 `file_size == written × 4`** 일 때만 정상 녹음이다.
 불일치·overflow·write error 면 **exit code 7** 로 끝난다.
 
+**큐는 lock-free SPSC 다.** 콜백은 `용량 확인 → memcpy 최대 2회 → head release store → 카운터` 만 한다.
+mutex 도 condition variable 도 쓰지 않는다 — writer 가 잠금을 쥔 채 밀리면 콜백이 기다리게 되기 때문이다.
+writer 는 2ms backoff 로 poll 한다.
+
 **정상 종료:** SIGTERM/SIGINT 핸들러가 플래그만 세우고, 메인 루프를 빠져나온 뒤
 `SDL 정지 → 큐 drain → writer join → fflush/fclose → 통계 출력` 순서로 정리한다.
+**drain 은 5초까지만 기다린다** — sink 가 영구 블로킹되면 join 이 돌아오지 않아 프로세스가 끝나지 못한다.
+초과하면 `write_error` 로 표시하고 스레드를 detach 한 뒤 통계만 남기고 `_Exit(7)`.
 SIGKILL 로 끝난 산출물은 정상 회의 원본으로 채택하지 않는다.
+
+## 장애 주입 테스트
+
+파일시스템 장애에 의존하지 않도록 테스트 훅을 둔다.
+
+| 환경변수 | 용도 |
+|---|---|
+| `WHISPER_PCM_QUEUE_SEC` | 큐를 줄여 overflow 강제 |
+| `WHISPER_PCM_FAIL_AFTER` | N 샘플 이후 short write 로 취급 |
+
+```bash
+# writer 영구 차단 — 콜백이 밀리지 않는지 확인
+mkfifo /tmp/slow.fifo; ( exec 7< /tmp/slow.fifo; sleep 40 ) &
+whisper-stream --json --pcm-out /tmp/slow.fifo -m <model> -l ko
+
+# overflow 강제
+WHISPER_PCM_QUEUE_SEC=2 whisper-stream --json --pcm-out /tmp/slow.fifo ...
+
+# short write 주입
+WHISPER_PCM_FAIL_AFTER=80000 whisper-stream --json --pcm-out /tmp/t.f32 ...
+```
+
+**실측 (각 14초):**
+
+| 케이스 | captured | queued | written | overflow | write_error | exit | cb_max |
+|---|---|---|---|---|---|---|---|
+| 정상 | 214,016 | = | = | false | false | 0 | 29.5µs |
+| writer 영구 차단 | 215,040 | = | 2,048 | false | true | 7 | **38.0µs** |
+| 큐 2초 | 221,184 | **32,768** | 0 | **true** | true | 7 | 329.5µs |
+| short write | 221,184 | = | **80,000** | false | **true** | 7 | 100.3µs |
+
+writer 가 영구 차단돼도 콜백 최대 38µs — **콜백은 writer 를 기다리지 않는다.**
+overflow 는 `captured > queued`, short write 는 `queued > written` 으로 구분된다.
 
 **캡처 시작 시점:** 모델 초기화가 **끝난 뒤에** 기록을 열고 캡처를 시작한다.
 초기화 실패한 시도가 PCM 파일을 만들면, 재시도가 그것을 덮어써 앞부분이 유실된다.
