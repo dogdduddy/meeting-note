@@ -427,7 +427,8 @@ while (is_running) {
 > 더 확실한 근거는 `--help` 출력이 완전히 일치하고 옵션 집합이 같다는 점, 그리고 이 트리가
 > 실제로 `v1.8.4-58-g95ea8f9b` 라는 점이다. **"기준선으로 쓸 만하다"까지가 정당한 결론이다.**
 > (처음 빌드한 동적 링크 바이너리는 786KB + `@rpath/libggml*.dylib` 의존이라 배포 방식이 달라진다 →
-> `BUILD_SHARED_LIBS=OFF` 로 기존과 같은 단일 정적 바이너리를 만들었다.)
+> `BUILD_SHARED_LIBS=OFF` 로 ggml/whisper 를 정적 링크해 기존과 같은 배포 형태로 맞췄다.
+> **완전한 정적 바이너리는 아니다** — SDL2 는 여전히 `libSDL2-2.0.0.dylib` 동적 의존이다.)
 
 **덤으로 확인된 것 — `-oj` JSON 스키마 (Phase 4-1의 입력 계약):**
 
@@ -525,6 +526,67 @@ return true;                                            // 조용해졌다 → �
 
 > **SLA 근거 부족:** 5초는 readiness 실측 **1회**(1초)에서 나온 값이다.
 > §7 Phase 1-5 는 "5회 측정 → p95 × 2" 를 요구한다. **아직 그 조건을 만족하지 않는다.**
+
+### 2-11. 단일 캡처 수단 — `--pcm-out` (2026-08-30)
+
+**먼저 시도한 것:** `ffmpeg -f avfoundation` 으로 단일 캡처 + 팬아웃(WAV 파일 + stdout PCM).
+**실패했다.**
+
+| | 내용 |
+|---|---|
+| 확인됨 | `Failed to create AV capture input device`. ffmpeg 단독으로도 재현. Homebrew ffmpeg 는 ad-hoc 서명, Info.plist 미바인딩 |
+| 확인됨 | 같은 셸에서 whisper-stream(SDL/CoreAudio)은 정상 캡처 |
+| 추정 | macOS TCC / AVFoundation 권한 경로 문제 |
+| 미확인 | `NSMicrophoneUsageDescription` 부재가 **유일한** 원인인지 (단정하려면 TCC 로그·wrapper 앱 비교 필요) |
+
+**채택한 것:** whisper-stream 이 이미 마이크 권한을 갖고 있으므로 **그 안에서 기록한다.**
+
+```
+SDL 콜백 ──┬──► 링 버퍼 ──► 추론 (best-effort, 밀리면 덮어씀)
+           └──► bounded queue(60초/3.8MB) ──► writer thread ──► part_NNN.f32
+```
+
+**콜백에서 파일을 직접 쓰지 않는다.** 초판 구현은 콜백에서 `fwrite` 했는데, 그러면
+디스크·Drive 지연이 **콜백을 밀어 캡처 프레임을 유실**시키고, PCM 과 카운터가 **함께** 빠지므로
+"샘플 수 일치" 검사로는 잡히지 않는다. (외부 평가 지적 — 타당했다)
+
+| 항목 | 처리 |
+|---|---|
+| 큐 overflow | `overflow=true` → 녹음 실패로 표시. 조용히 버리지 않는다 |
+| short write / 디스크 부족 | `fwrite` 반환값·`ferror` 확인 → `write_error=true` |
+| 카운터 원자성 | `m_total_in` 증가를 **링 버퍼 갱신과 같은 잠금 안으로** 이동 (get 스냅샷과 어긋나지 않게) |
+| 정상 종료 | SIGTERM/SIGINT 핸들러 → 플래그 → `SDL 정지 → drain → join → fflush/fclose → 통계` |
+| 종료 순서 | 소멸자에서 **SDL 장치를 먼저 닫고** writer 를 정리 (콜백이 닫힌 FILE* 를 만지지 않게) |
+| 캡처 시작 시점 | **모델 초기화 이후.** 실패한 시도가 PCM 파일을 만들면 재시도가 앞부분을 덮어쓴다 |
+
+**종료 시 통계 (서버의 녹음 채택 판정 입력):**
+
+```json
+{"type":"stats","captured_samples":279552,"queued_samples":279552,
+ "written_samples":279552,"overflow":false,"write_error":false,"ok":true}
+```
+
+불일치·overflow·write error 면 **exit 7**.
+
+**실측 (마이크 17.5초, SIGTERM 정상 종료):**
+
+| # | 조건 | 결과 |
+|---|---|---|
+| 1 | `file_size == written × 4` | 1,118,208 == 1,118,208 ✅ |
+| 2 | `captured == queued == written` | 279,552 세 값 모두 동일 ✅ |
+| 3 | 모든 `t_end_sample <= written_samples` | ✅ |
+| 4 | `t_end_sample` 단조 증가 | ✅ |
+| 5 | 마지막 window → 파일 끝 | 4,096 샘플(0.256초) — 추론 꼬리 ✅ |
+
+> **이것은 "단일 시간축 수단의 spike 성공"이다. 제품 통합 완료가 아니다.**
+> 서버는 아직 이 옵션들을 쓰지 않는다. 아래 검증이 남아 있다:
+>
+> | # | 남은 검증 | 방법 |
+> |---|---|---|
+> | 7 | writer 를 인위적으로 느리게 해도 콜백이 블로킹되지 않음 | 느린 reader 를 붙인 FIFO 로 pcm-out |
+> | 8 | overflow / disk full / short write 주입 시 정상 녹음으로 채택하지 않음 | 큐 축소 빌드 + 소용량 볼륨 |
+> | 6 | 30분 녹음에서 `PCM 길이 / 활성 벽시계` 오차 ≤ 1% | 장시간 실측 |
+> | 9~14 | part offset, CPU 폴백, SIGKILL 표시, fixture/replay, 파서 단위 테스트 | 서버 통합과 함께 |
 
 ---
 
@@ -1201,7 +1263,7 @@ LLM_DISABLE_THINKING=1                   # Qwen thinking 모드 차단
 | 8 | 로컬 요약 + Gemini 완전 제거 | 완료 기준 1~5 |
 | 9 | UI · 지속 튜닝 | — |
 
-### Phase 0 — Gemini 즉시 비활성화 & 위생 · *1~2시간* · **완료 (2026-08-29, `407cdf7`)**
+### Phase 0 — Gemini 즉시 비활성화 & 위생 · *1~2시간* · **완료 (2026-08-29, `8c93780`)**
 외부 전송 제거가 목적인데 Phase 8까지 미룰 이유가 없다.
 
 > **실행 중 발견:** 0-2를 "초기 커밋"으로 계획했으나 **저장소에는 이미 커밋 5개가 있었다.**
@@ -1247,11 +1309,18 @@ LLM_DISABLE_THINKING=1                   # Qwen thinking 모드 차단
 ### Phase 2 — 타임스탬프 확보 · stdout 파서 · 가설 이벤트 모델 · *1~1.5일*
 **Phase 1만으로는 `realtime.txt`가 여전히 0바이트다** (§2-2). 그리고 **시간 정보도 아직 없다** (§2-5).
 
-- **2-1** **타임스탬프 확보 결정 실행 (§2-5)** — `--step 0` VAD 모드 전환. 게이트 a~e 5개.
-  특히 **(b) 세그먼트 타임스탬프가 chunk 상대인지 절대인지 확정** — 이걸 틀리면 정렬이 통째로 어긋난다.
-  **실패 시 안 A(재빌드)로 전환** — 이 결정 없이 2-4 이후는 진행 불가
+- **2-1** ~~`--step 0` VAD 전환~~ → **완료·불필요.** 재빌드(경로 2)로 `--json` 이 **두 모드 모두에**
+  샘플 단위 윈도우 경계를 주므로, 타임스탬프 때문에 VAD 를 고를 이유가 없다.
+  - **기본 모드 = sliding** (`--step 3000 --length 8000 --keep 200`). VAD 는 실험 플래그로만 유지
+  - 이유: VAD 는 무음에서 환각률 100%(19/19, §2-10)였고, 타임스탬프 이점은 사라졌다
+  - **정확한 계약:** sliding JSON 이 주는 것은 **추론 창(window) 시간**이지 문장 단위 정밀 타임스탬프가 아니다.
+    JFK 재생에서 각 segment 의 `t0/t1` 은 해당 창 전체와 같았다. **이 정밀도로 §4-4 시간창 정렬이
+    충분한지 fixture 로 검증해야 한다**
+  - `meta.json` 에 사용 모드와 `step/length/keep` 을 기록한다
 - **2-2** `lib/stt.js`: **ANSI(`ESC[2K`) / CR / 패딩 공백 스트립** → 그 다음 필터
-  - **모드별 fixture 2종을 각각 고정**한다: `sliding-window.raw`(ANSI/CR) · `vad.raw`(헤더+타임스탬프) (§8 테스트 1a/1b)
+  - **fixture 는 NDJSON 으로 만든다.** `--json` 을 항상 켜므로 ANSI/CR 파싱 경로는 제품에서 쓰지 않는다
+  - **같은 PCM 을 `--pcm-stdin` 으로 실시간 속도 재생**해 sliding/VAD fixture 를 만든다.
+    모드마다 마이크로 다시 녹음하지 않는다 — 입력이 동일해야 A/B 비교가 성립한다
 - **2-3** **`realtime.observations.jsonl` 기록** — stdout 구조 그대로(`part`/`iteration`/`segment_index`),
   **해석 없이.** `seg_timebase`는 2-1에서 확정한 값을 적는다 (§3-1 계층 1)
 - **2-4** **안정화기 → `realtime.jsonl` canonical 이벤트** 발행 —
@@ -1262,40 +1331,26 @@ LLM_DISABLE_THINKING=1                   # Qwen thinking 모드 차단
 - **2-7** 검증: 5분 테스트 녹음에서 (a) 중복 전사 없음 (b) 접기 결과가 안정적
   (c) **replay가 원 실행과 동일한 canonical을 만든다** (d) **이제 `realtime.txt`가 채워진다**
 
-### Phase 3 — 단일 캡처 백엔드 결정 · *3A: 1일 / 3B: 1일 / 3C: 재산정*
-**데이터 계층(Phase 4)보다 먼저 한다.** 정밀 STT 계층은 *어떤 WAV를 입력으로 받는가*에 의존하는데,
-sox가 미설치(§2-4)이고 백엔드가 미정인 상태에서 그 위를 지으면 **입력이 없는 코드**가 된다.
+### Phase 3 — 단일 캡처 통합 · *1~2일*
+**데이터 계층(Phase 4)보다 먼저 한다.** 정밀 STT 계층은 *어떤 WAV를 입력으로 받는가*에 의존한다.
 
-> **3판의 "Phase 3 = 1일" 추정은 후보 A가 통과할 때만 유효하다.**
-> 후보 A는 VAD 모드와 결합하면 더 위험하고(§4-0), 후보 B는 아직 **설계 과제**다.
-> 그래서 셋으로 나눈다. **3C로 가면 전체 일정을 다시 산정한다.**
+> **3판·4판의 3A/3B/3C(= `--save-audio` spike → 제품화 → 후보 B 설계)는 폐기됐다.**
+> `--save-audio` 는 VAD 모드에서 20배 중복 기록으로 **코드상 실패가 확정**됐고(§2-7),
+> 후보 B 는 `--pcm-out` 으로 **이미 구현·spike 검증됐다**(§2-11). 남은 것은 통합이다.
 
-**Phase 3A — 후보 A 기술 검증 spike · *1일*** (제품 코드를 쓰지 않는다. 버리는 코드로 확인만 한다)
+- **3-1** `server.js` 가 whisper-stream 을 `--json --pcm-out <로컬작업경로>/part_NNN.f32` 로 spawn
+  - **PCM 은 Drive 경로에 쓰지 않는다.** Drive 지연이 writer 를 막으면 큐가 찬다.
+    로컬 작업 디렉토리에 쓰고 종료 후 회의 디렉토리로 옮긴다
+- **3-2** **SoX 제거** — 캡처는 whisper-stream 하나뿐이다 (§10 결정 3 확정)
+- **3-3** 종료 시 `{"type":"stats"}` 로 녹음 채택 판정:
+  `captured == queued == written` 이고 `file_size == written × 4` 이며 `overflow/write_error` 없음
+- **3-4** `f32 → WAV` 변환(ffmpeg, **파일→파일이라 마이크 권한 불필요**) → 파트 concat → `full.wav`
+- **3-5** 일시정지/재개: 파트별 `.f32`, **part offset 은 이전 파트의 실제 written_samples 로 누적**
+- **3-6** SIGTERM 후 정상 `close` 를 기다린다. SIGKILL 로 끝난 산출물은 **정상 회의 원본으로 채택하지 않는다**
+- **3-7** 남은 spike 검증(§2-11): writer 지연 시 콜백 논블로킹, overflow/디스크 부족 주입, 30분 오차 ≤ 1%
 
-- **3A-1** `--save-audio` + `--step 0` 조합으로 **30분 이상 연속 캡처** (§4-0 시험 조건 1: SoX 완전 중단)
-- **3A-2** `cannot process audio fast enough` 경고 **0회** 확인
-- **3A-3** **녹음 무결성 게이트** — `WAV 샘플 수 / 벽시계 활성 시간` 오차 **≤ 1%** (§4-0-1 표)
-- **3A-4** **무음 구간 중복 기록 검사** — VAD 분기가 겹친 버퍼를 반복 기록하지 않는지
-  (파형 자기상관 또는 동일 블록 해시 반복으로 확인)
-- **3A-5** **정렬 시간축 게이트** — affine 보정 후 잔여 오차 **≤ 2초** (§4-0-1)
-- **판정:** 3A-2~3A-5 전부 통과 → **3B**. 하나라도 실패 → **3C**
-
-**Phase 3B — 후보 A 제품화 · *1일*** (3A 통과 시에만)
-
-- **3B-1** `spawn(..., { cwd: currentMeetingDir })` 배선 — **파일을 옮기지 않는다** (§4-0)
-- **3B-2** 종료 후 timestamp 파일명 식별 로직 (시작 시각 기록 + 신규 `*.wav` 매칭)
-- **3B-3** 일시정지/재개 오프셋을 **WAV 샘플 수**로 누적 → **§4-0-1 affine 보정 구현**
-  (파트 종료 시 `scale` 확정 → 보정된 canonical 이벤트 재append)
-- **3B-4** 두 게이트를 **런타임 검사로 상시화** — 녹음 무결성 실패는 경고, 정렬 시간축 실패는 해당 파트 정렬 포기
-- **3B-5** SoX 관련 코드 제거 (§10 결정 3 확정)
-
-**Phase 3C — 후보 B 설계 & 일정 재산정 · *별도 산정*** (3A 실패 시)
-
-- **3C-1** B-1 / B-2 / B-3 중 선택 (§4-0). **B-1이 1순위** — §2-5 안 A와 재빌드를 공유한다
-- **3C-2** B-1이면: whisper.cpp clone → stdin PCM(또는 ring buffer) 패치 → 빌드.
-  **§2-5 안 A(타임스탬프 JSON 출력)도 같은 빌드에서 함께 처리**한다
-- **3C-3** 디스크 확보 (§2-4 — 빌드 ~1GB. 모델·과거 WAV와 동시 불가)
-- **3C-4** **전체 일정 재산정 후 진행.** 여기서부터는 3판·4판의 기간 추정이 무효다
+**통합이 끝나면** `WAV 샘플 수 == stream 샘플 카운터` 가 구조적으로 보장되므로
+**§4-0-1 affine 보정이 비로소 불필요해진다** (`scale = 1`). 그 전까지는 유효하다.
 
 ### Phase 4 — 데이터 계층 분리 · *반나절*
 - **4-1** whisper-cli `--no-timestamps` 제거, **`-oj -of <임시경로>` → 생성된 JSON 파일 파싱**
@@ -1367,8 +1422,9 @@ sox가 미설치(§2-4)이고 백엔드가 미정인 상태에서 그 위를 지
 
 | # | 테스트 | Phase | 내용 |
 |---|---|---|---|
-| 1a | **sliding-window fixture 테스트** | 2 | `test/fixtures/sliding-window.raw` — **ANSI(`ESC[2K`)·CR·패딩 공백** 처리. §2-2가 실패한 지점 |
-| 1b | **VAD fixture 테스트** | 2 | `test/fixtures/vad.raw` — `### Transcription N START` 헤더 파싱, `[t0 --> t1]` 세그먼트, **chunk 상대/절대 변환**, iteration 겹침 처리. **출력 형식이 1a와 완전히 다르므로 fixture를 합치지 않는다** |
+| 1a | **NDJSON 파서 테스트 (sliding)** | 2 | `test/fixtures/sliding.ndjson` — `ready`/`window`/`stats` 파싱, 샘플 경계, **잘못된 JSON 한 줄이 전체 스트림 파서를 죽이지 않을 것** |
+| 1b | **NDJSON 파서 테스트 (VAD)** | 2 | `test/fixtures/vad.ndjson` — iteration 겹침 처리. **1a 와 같은 PCM 을 `--pcm-stdin` 으로 재생해 만든다** (입력이 같아야 A/B 비교가 성립) |
+| 1e | **stats 검증 테스트** | 3 | `captured==queued==written`, `file_size == written×4`, `t_end <= written`, `t_end` 단조 증가 |
 | 1c | **replay 결정성 테스트** | 2 | 같은 `observations.jsonl`을 두 번 replay하면 **동일한 canonical**이 나온다 (§3-1). 안정화 파라미터 튜닝의 전제 |
 | 1d | **affine 보정 테스트** | 3 | 알려진 `scale`을 주입했을 때 `pre_correction`/`post_correction`이 기대대로. `scale=1`이면 항등 (§4-0-1) |
 | 2 | **span 매핑 테스트** | 6 | NFC 정규화·공백·문장부호 제거 전후로 정규화 인덱스 ↔ 원문 인덱스 왕복이 무손실인지. 한글 자모 결합·전각 문장부호·이모지 포함 |
@@ -1427,7 +1483,7 @@ sox가 미설치(§2-4)이고 백엔드가 미정인 상태에서 그 위를 지
 |---|---|---|---|
 | 1 | 로컬 LLM 런타임 | **둘 다 지원.** OpenAI 호환 추상화 + `response_format` 공통 경로. GBNF 변환기 만들지 않음 | §6, Phase 7-2 |
 | 2 | 실시간 STT 모델 | **정밀과 분리.** 실시간 `small`(q5_1) / 정밀 `large-v3-turbo-q5_0`. **근거는 실시간성** (오류 독립성 아님) | Phase 1-3, 리스크 4 |
-| 3 | 녹음 백엔드 | **보류.** §4-0 후보 A가 채택되면 sox 자체가 불필요해진다. **Phase 3A spike 결과를 보고 결정.** 후보 A 실패 확률을 낮게 잡지 않는다 | §4-0, Phase 3 |
+| 3 | 녹음 백엔드 | **결정됨 — whisper-stream `--pcm-out`.** SoX 제거. ffmpeg 캡처는 마이크를 못 열어 탈락(§2-11), `--save-audio` 는 VAD 에서 중복 기록으로 탈락(§2-7) | §2-11, Phase 3 |
 | 4 | 모듈명 | `rover.js` → **`align.js`**. 이 알고리즘은 ROVER가 아니다 | §4-3 |
 | 5 | 기준본 | **`precise.jsonl`** (`precise.txt` 아님). raw 계층 절대 보존 | §3 산출물 계약 |
 | 6 | 완료 기준 | 길이 비율은 **안전장치**. 품질 기준은 **CER** | §1 |
@@ -1441,7 +1497,10 @@ sox가 미설치(§2-4)이고 백엔드가 미정인 상태에서 그 위를 지
 | 13 | **실시간 기록 계층** | **observation(원시) / canonical(안정화) 2계층.** `revision`은 **안정화기가 만든 canonical**의 revision이다. VAD 모드에는 "같은 윈도우 재출력"이 없다 | §3-1, Phase 2-3·2-4 |
 | 14 | **시간축 변환** | **파트별 affine 보정.** `scale = 실제 WAV 샘플 / (활성 녹음 ms × 16)`. 파트 종료 시 확정 → 보정본 재append | §4-0-1, Phase 3B-3 |
 | 15 | **두 게이트 분리** | **녹음 무결성(1%)** 과 **정렬 시간축(보정 후 2초)** 은 다른 질문이다. 30분 파트에서 1% = 18초 > 오버랩 ±10초 | §4-0-1 |
-| 16 | **후보 B** | 이름이 아니라 설계 과제. **B-1(stdin PCM 재빌드) 1순위** — §2-5 안 A와 재빌드 공유. **3C 진입 시 일정 재산정** | §4-0, Phase 3C |
+| 16 | **후보 B** | **구현 완료(spike).** `--pcm-out`(캡처 콜백 → 큐 → writer thread) + `--pcm-stdin`. 3A/3B/3C 분할은 폐기 | §2-11, Phase 3 |
+| 20 | **실시간 STT 모드** | **기본 sliding**(`--step 3000 --length 8000 --keep 200`), VAD 는 실험 플래그. `--json` 이 두 모드 모두에 샘플 경계를 주므로 타임스탬프 때문에 VAD 를 고를 이유가 없어졌고, VAD 는 무음 환각률 100% | §2-10, Phase 2-1 |
+| 21 | **PCM 기록 위치** | **Drive 아닌 로컬 작업 디렉토리.** Drive 지연이 writer 를 막으면 큐가 찬다. 종료 후 회의 디렉토리로 이동 | Phase 3-1 |
+| 22 | **녹음 채택 조건** | `captured == queued == written` **그리고** `file_size == written × 4` **그리고** overflow/write_error 없음. SIGKILL 종료본은 채택하지 않음 | §2-11, Phase 3-3 |
 | 17 | **평가 세트 규모** | 프로토타입 판정 3개 / **기본 활성화 판정은 유형별 튜닝·홀드아웃 6개 또는 LOO** | §5, Phase 5 |
 | 18 | **CER 규격** | 게이트는 **normalized CER**(NFC·공백/문장부호 제거·소문자·숫자 통일). strict는 진단용 병기. `cer_spec` 버전 기록 | §5-2 |
 | 19 | **요약 입력** | **`merged.jsonl`** (`merged.txt` 아님). source·환각 플래그 유지 | §4-9, Phase 8-1 |
@@ -1455,8 +1514,10 @@ sox가 미설치(§2-4)이고 백엔드가 미정인 상태에서 그 위를 지
 |---|---|---|
 | 1 | **실측 CER 기준선** (realtime / precise) | Phase 5-4 |
 | 2 | **실측 일치율** | Phase 6-4 |
-| 3 | `--save-audio` 오디오 드롭·중복 기록 여부 | Phase 3A |
-| 4 | 녹음 백엔드 최종 결정 (3B냐 3C냐) | Phase 3A 판정 |
+| 3 | ~~`--save-audio` 드롭 여부~~ | **해소** — VAD 중복 기록으로 폐기 (§2-7) |
+| 4 | ~~녹음 백엔드~~ | **해소** — `--pcm-out` (§2-11) |
+| 12 | **writer 지연 시 콜백 논블로킹 / overflow·디스크부족 주입** | Phase 3-7 |
+| 13 | **sliding 창 정밀도로 §4-4 정렬이 충분한가** | Phase 2 fixture |
 | 5 | **VAD 모드 지연·누락 실측** (안 B 채택 여부) | Phase 2-1 |
 | 8 | **세그먼트 타임스탬프가 chunk 상대인가 절대인가** | Phase 2-1 게이트 b |
 | 9 | **파트별 `scale` 실측치와 잔여 오차 분포** | Phase 3A-5 |

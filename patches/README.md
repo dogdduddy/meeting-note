@@ -10,15 +10,39 @@ PLAN.md §2-8 **경로 2** — 한 번의 재빌드로 두 문제를 같이 해�
 
 ## `--pcm-out` 이 핵심이다
 
-whisper-stream 이 이미 SDL 로 마이크를 잡고 있다. 여기서 **캡처 콜백이 직접 PCM 을 파일로 쓰면**
-캡처가 하나이면서 녹음이 추론 속도와 무관해진다.
+whisper-stream 이 이미 SDL 로 마이크를 잡고 있다. 여기서 캡처 경로가 직접 PCM 을 남기면
+캡처가 하나이면서 녹음이 **추론 지연**과 무관해진다.
 
 | | 쓰는 위치 | 추론이 밀리면 |
 |---|---|---|
-| `--save-audio` (upstream) | 메인 루프 | **드롭분이 WAV 에 안 들어간다** (§4-0). VAD 모드에서는 20배 중복 기록 (§2-7) |
-| **`--pcm-out` (이 패치)** | **SDL 콜백** | **전량 기록된다.** 추론은 링 버퍼에서 best-effort 로 가져갈 뿐이다 |
+| `--save-audio` (upstream) | 메인 루프 | **드롭분이 WAV 에 안 들어간다**. VAD 모드에서는 20배 중복 기록 |
+| **`--pcm-out` (이 패치)** | 캡처 콜백 → **큐** → writer thread | 링 버퍼와 무관하게 기록된다 |
 
-`--json` 의 샘플 카운터도 같은 콜백에서 증가하므로 **기록된 PCM 과 정확히 같은 시간축**이다.
+**콜백에서 파일을 직접 쓰지 않는다.** 콜백은 bounded queue(60초, 약 3.8MB)에 복사만 하고
+writer thread 가 파일에 쓴다. 콜백에서 `fwrite` 를 하면 디스크·Drive 가 느려질 때
+**콜백 자체가 밀려 캡처 프레임이 유실**되는데, 그러면 PCM 과 카운터가 함께 빠지므로
+"샘플 수가 같다"는 검사로는 유실을 잡을 수 없다.
+
+`--json` 의 샘플 카운터는 링 버퍼 갱신과 **같은 잠금 안에서** 증가하므로
+`get()` 이 "이전 링 버퍼 + 새 end_sample" 을 보는 어긋남이 없다.
+
+**카운터 3종 — 녹음 채택 판정에 쓴다:**
+
+| 카운터 | 의미 |
+|---|---|
+| `captured_samples` | SDL 이 콜백으로 전달한 양 |
+| `queued_samples` | writer 큐에 수용된 양 (overflow 시 여기서 벌어진다) |
+| `written_samples` | 파일에 실제 기록된 양 (short write 시 여기서 벌어진다) |
+
+종료 시 `{"type":"stats", ...}` 로 출력하고, **셋이 같고 `file_size == written × 4`** 일 때만 정상 녹음이다.
+불일치·overflow·write error 면 **exit code 7** 로 끝난다.
+
+**정상 종료:** SIGTERM/SIGINT 핸들러가 플래그만 세우고, 메인 루프를 빠져나온 뒤
+`SDL 정지 → 큐 drain → writer join → fflush/fclose → 통계 출력` 순서로 정리한다.
+SIGKILL 로 끝난 산출물은 정상 회의 원본으로 채택하지 않는다.
+
+**캡처 시작 시점:** 모델 초기화가 **끝난 뒤에** 기록을 열고 캡처를 시작한다.
+초기화 실패한 시도가 PCM 파일을 만들면, 재시도가 그것을 덮어써 앞부분이 유실된다.
 
 **실측 (마이크 21.6초):**
 
@@ -37,10 +61,16 @@ ffmpeg -f f32le -ar 16000 -ac 1 -i part_000.f32 part_000.wav
 ### 왜 ffmpeg 로 캡처하지 않았나
 
 `ffmpeg -f avfoundation -i ":0"` 로 단일 캡처 + 팬아웃을 하려 했으나
-**ffmpeg 가 마이크를 열지 못한다** (`Failed to create AV capture input device`).
-Homebrew 의 ad-hoc 서명 CLI 바이너리에는 `NSMicrophoneUsageDescription` 이 없어
-AVFoundation 캡처가 거부된다. SDL 은 CoreAudio 경로라 영향을 받지 않는다.
-→ 이미 권한이 동작하는 whisper-stream 안에서 기록하는 편이 낫다.
+**ffmpeg 가 마이크를 열지 못한다.**
+
+| | 내용 |
+|---|---|
+| **확인됨** | `Failed to create AV capture input device: Cannot use MacBook Pro 마이크`. ffmpeg 단독 실행에서도 재현. Homebrew ffmpeg 는 ad-hoc 서명이고 Info.plist 가 바인딩돼 있지 않다 |
+| **확인됨** | 같은 셸에서 whisper-stream(SDL/CoreAudio)은 정상 캡처된다 |
+| **추정** | macOS TCC / AVFoundation 권한 경로 문제 |
+| **미확인** | `NSMicrophoneUsageDescription` 부재가 **유일한** 원인인지. 단정하려면 TCC 로그나 wrapper 앱 비교가 필요하다 |
+
+→ 원인을 더 파기보다, 이미 권한이 동작하는 whisper-stream 안에서 기록하는 편이 낫다.
 
 ## 왜 ms가 아니라 샘플인가
 
@@ -72,7 +102,7 @@ cd ~/whisper.cpp
 cp <이 디렉토리>/audio-stdin.h examples/stream/audio-stdin.h
 patch -p1 < <이 디렉토리>/whisper-stream-json-pcmstdin.patch
 
-# 3) 빌드 (기존과 같은 단일 정적 바이너리)
+# 3) 빌드 (ggml/whisper 정적 링크. SDL2 는 dylib 의존이 남는다 — 완전 정적 아님)
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DWHISPER_SDL2=ON \
   -DCMAKE_PREFIX_PATH=/opt/homebrew -DBUILD_SHARED_LIBS=OFF
 cmake --build build -j8 --target whisper-stream whisper-cli

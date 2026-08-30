@@ -110,8 +110,14 @@ function broadcast(type, data) {
 }
 
 // ─── whisper-stream 실시간 STT ──────────────────────
+let sttAttemptSeq = 0;
+
 function startWhisperStream(opts = {}) {
   const forceCpu = !!opts.forceCpu;
+  // attempt 단위로 오류를 다룬다. GPU 시도가 실패하고 CPU 재시도가 성공하면
+  // GPU 시도의 오류는 사용자에게 남으면 안 된다.
+  const attemptId = ++sttAttemptSeq;
+  const pendingErrors = [];
 
   if (!fs.existsSync(WHISPER_STREAM)) {
     console.log("[System] whisper-stream 바이너리 없음 — 실시간 STT 건너뜀");
@@ -190,8 +196,10 @@ function startWhisperStream(opts = {}) {
       clearTimers();
       const elapsed = Date.now() - spawnedAt;
       console.log(`[System] whisper-stream readiness ${elapsed}ms (SLA ${READY_SLA_MS}ms)`);
-      // 전용 이벤트 — UI 가 "준비 느림" 경고를 해제하는 신호로 쓴다
-      broadcast("stt-ready", { elapsedMs: elapsed, cpu: forceCpu });
+      // 전용 이벤트 — UI 가 "준비 느림" 경고를 해제하는 신호로 쓴다.
+      // 이 attempt 가 성공했으므로 보관해둔 오류는 폐기한다.
+      pendingErrors.length = 0;
+      broadcast("stt-ready", { elapsedMs: elapsed, cpu: forceCpu, attemptId });
     }
 
     buffer += raw;
@@ -223,7 +231,16 @@ function startWhisperStream(opts = {}) {
 
     // 인자 오류·초기화 실패는 전부 stderr 로 온다. 지금까지 여기서 끊겨 UI에 안 보였다 (§2-1).
     if (/\berror\b:/i.test(msg) || /failed to/i.test(msg)) {
-      broadcast("recording-error", { message: `실시간 STT: ${msg.split("\n")[0]}`, severity: "error" });
+      const line = msg.split("\n")[0];
+      if (ready) {
+        // 이미 동작 중에 난 오류는 바로 보여준다
+        broadcast("recording-error", { message: `실시간 STT: ${line}`, severity: "error", attemptId });
+      } else {
+        // readiness 이전 오류는 이 attempt 에 보관한다.
+        // 재시도가 성공하면 폐기하고, 최종 실패일 때만 보여준다.
+        pendingErrors.push(line);
+        console.log(`[System] attempt ${attemptId} 오류 보관: ${line}`);
+      }
     }
     // Phase 1-2 — 캡처 디바이스 목록을 로그로 남긴다
     if (/capture device/i.test(msg)) {
@@ -242,16 +259,21 @@ function startWhisperStream(opts = {}) {
       if (!forceCpu) {
         // GPU 초기화 실패로 죽는 경우가 보고된 적이 있다(재현되지 않음).
         // 원인을 특정하지 않고, readiness 전 종료면 CPU 로 한 번만 재시도한다.
-        console.log("[System] readiness 전 종료 — CPU(-ng)로 1회 재시도");
+        // 이 attempt 의 오류는 아직 보여주지 않는다 — 재시도가 성공할 수 있다.
+        console.log(`[System] attempt ${attemptId} readiness 전 종료 — CPU(-ng)로 1회 재시도`);
         broadcast("recording-error", {
           message: "실시간 STT가 준비 전에 종료돼 CPU 모드로 재시도합니다",
           severity: "warn",
+          attemptId,
         });
         startWhisperStream({ forceCpu: true });
       } else {
+        // 최종 실패 — 여기서 처음으로 오류를 보여준다
+        const detail = pendingErrors.length ? ` / ${pendingErrors[0]}` : "";
         broadcast("recording-error", {
-          message: `실시간 STT가 CPU 재시도에서도 준비 전에 종료됐습니다 (code ${code}, ${alive}ms) — stderr 로그를 확인하세요`,
+          message: `실시간 STT가 CPU 재시도에서도 준비 전에 종료됐습니다 (code ${code}, ${alive}ms)${detail}`,
           severity: "error",
+          attemptId,
         });
       }
     }
