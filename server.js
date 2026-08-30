@@ -36,6 +36,19 @@ function kstNow() {
   return new Date(Date.now() + 9 * 60 * 60 * 1000);
 }
 
+// 같은 분 안에 회의를 두 번 시작하면 폴더가 겹쳐 meta.json·part·full.wav 를 덮어쓴다.
+// 초를 포함하고, 그래도 존재하면 단조 증가 suffix 를 붙여 **항상 새 디렉터리**를 만든다.
+function createMeetingDir() {
+  const base = path.join(MEETINGS_DIR, kstDirName());
+  let dir = base;
+  let n = 1;
+  while (fs.existsSync(dir)) {
+    dir = `${base}-${n++}`;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 function kstDirName() {
   const now = kstNow();
   const y = now.getUTCFullYear();
@@ -43,7 +56,8 @@ function kstDirName() {
   const d = String(now.getUTCDate()).padStart(2, "0");
   const h = String(now.getUTCHours()).padStart(2, "0");
   const mi = String(now.getUTCMinutes()).padStart(2, "0");
-  return `${y}${mo}${d}_${h}${mi}`;
+  const sec = String(now.getUTCSeconds()).padStart(2, "0");
+  return `${y}${mo}${d}_${h}${mi}${sec}`;
 }
 
 function kstISO() {
@@ -137,20 +151,53 @@ function broadcast(type, data) {
   });
 }
 
+// ─── 세션 상태 기계 (PLAN.md Phase 3) ───────────────
+//
+//   idle → preparing → recording → pausing → paused
+//                            └───→ stopping → idle
+//   paused → preparing → recording
+//   모든 단계 → failed
+//
+// readiness 를 기다리는 동안에는 isRecording 이 아직 false 다.
+// 상태 없이 isRecording 만 보면 시작 버튼을 두 번 눌렀을 때 세션과 whisper-stream 이
+// 두 개 만들어진다. 상태 전이는 **비동기 작업을 시작하기 전에** 한다.
+const S = {
+  IDLE: "idle", PREPARING: "preparing", RECORDING: "recording",
+  PAUSING: "pausing", PAUSED: "paused", STOPPING: "stopping", FAILED: "failed",
+};
+let sessionState = S.IDLE;
+
+function setState(next, extra = {}) {
+  sessionState = next;
+  isRecording = next === S.RECORDING || next === S.PAUSING || next === S.PAUSED || next === S.PREPARING;
+  isPaused = next === S.PAUSED;
+  broadcast("status", {
+    state: next,
+    preparing: next === S.PREPARING,
+    isRecording: next === S.RECORDING || next === S.PAUSED,
+    isPaused: next === S.PAUSED,
+    ...extra,
+  });
+}
+
+function reject409(res, allowed) {
+  return res.status(409).json({
+    error: `현재 상태(${sessionState})에서는 처리할 수 없습니다. 허용 상태: ${allowed.join(", ")}`,
+    state: sessionState,
+  });
+}
+
 // ─── whisper-stream 실시간 STT ──────────────────────
 let sttAttemptSeq = 0;
 
-function startWhisperStream(opts = {}) {
+// attempt 하나의 수명. terminal 결정은 **정확히 한 번만** 내린다.
+// Node 는 spawn 실패 시 error 뒤에 close 를 보낼 수 있어서, 두 핸들러가 각자
+// 재시도를 결정하면 /api/start 는 실패를 반환했는데 CPU whisper-stream 이
+// 백그라운드에서 마이크를 잡는 고아 프로세스가 생긴다.
+function startAttempt(part, opts = {}) {
   const forceCpu = !!opts.forceCpu;
-  const part = opts.part;
-  // attempt 단위로 오류를 다룬다. GPU 시도가 실패하고 CPU 재시도가 성공하면
-  // GPU 시도의 오류는 사용자에게 남으면 안 된다.
   const attemptId = ++sttAttemptSeq;
-  const pendingErrors = [];
 
-  // 단일 캡처 이후 whisper-stream 은 유일한 녹음기다.
-  // "실시간 STT 만 건너뛰고 정밀 녹음은 계속" 이라는 상태가 존재하지 않으므로,
-  // 아래 조건은 전부 **녹음 시작 실패**다 (예전처럼 경고 후 계속하지 않는다).
   if (!fs.existsSync(WHISPER_STREAM)) {
     return Promise.reject(new Error(`whisper-stream 바이너리가 없습니다: ${WHISPER_STREAM}`));
   }
@@ -158,131 +205,111 @@ function startWhisperStream(opts = {}) {
     return Promise.reject(new Error(`실시간 STT 모델이 없습니다: ${STREAM_MODEL}`));
   }
 
-  // attempt 마다 다른 PCM 경로를 쓴다. GPU 시도가 파일을 만든 뒤 실패하고
-  // CPU 재시도가 같은 경로를 덮어쓰면 앞부분이 유실된다.
+  // attempt 마다 다른 PCM 경로. 실패한 attempt 가 만든 파일을 재시도가 덮어쓰면 안 된다.
   const pcmPath = path.join(sessionWorkDir, `part_${String(part.index).padStart(3, "0")}_a${attemptId}.f32`);
 
-  // PLAN.md Phase 1-1 — 이 빌드의 whisper-stream 에는 --prompt 가 없다 (§2-1).
-  // PLAN.md Phase 1-2 — -c 1 제거, 기본값(-1) 사용.
-  // PLAN.md 결정 20 — 기본 모드는 sliding. --json 이 샘플 단위 창 경계를 준다.
   const args = [
-    "-m", STREAM_MODEL,
-    "-l", "ko",
-    "--step", "3000",
-    "--length", "8000",
-    "-vth", "0.6",
-    "--keep", "200",
-    "--json",
-    "--pcm-out", pcmPath,
+    "-m", STREAM_MODEL, "-l", "ko",
+    "--step", "3000", "--length", "8000", "-vth", "0.6", "--keep", "200",
+    "--json", "--pcm-out", pcmPath,
   ];
   if (forceCpu) args.push("-ng");
 
-  console.log(`[System] whisper-stream 시작 (part ${part.index}, attempt ${attemptId}${forceCpu ? ", CPU 폴백" : ""})`);
-  console.log(`[System]   pcm-out: ${pcmPath}`);
-
-  // 테스트 훅 환경변수가 부모 셸에 남아 있으면 실제 녹음을 고의로 실패시킬 수 있다.
-  // 제품 바이너리는 훅을 컴파일하지 않지만(§2-12), 이중으로 막는다.
   const childEnv = { ...process.env };
   delete childEnv.WHISPER_PCM_QUEUE_SEC;
   delete childEnv.WHISPER_PCM_FAIL_AFTER;
 
-  const proc = spawn(WHISPER_STREAM, args, { cwd: __dirname, env: childEnv });
-  whisperStreamProc = proc;
+  console.log(`[System] whisper-stream 시작 (part ${part.index}, attempt ${attemptId}${forceCpu ? ", CPU" : ""}) → ${pcmPath}`);
 
-  const spawnedAt = Date.now();
-  let ready = false;
-  let settled = false;
-  let slaTimer = null;
-  let hardTimer = null;
-
-  const clearTimers = () => {
-    if (slaTimer) clearTimeout(slaTimer);
-    if (hardTimer) clearTimeout(hardTimer);
-    slaTimer = hardTimer = null;
+  const attempt = {
+    attemptId, forceCpu, pcmPath,
+    proc: null, parser: null,
+    ready: false, terminal: null,     // "ready" | "failed" | "closed"
+    spawnError: null,
+    result: null,                     // { exitCode, signal, forcedKill, stats, statsCount, parseErrors }
+    stopRequested: false,
+    pendingErrors: [],
   };
+  part.attempts.push(attempt);
+  part.activeAttempt = attempt;
 
   return new Promise((resolve, reject) => {
-    const settleOk = () => {
-      if (settled) return;
-      settled = true;
-      resolve({ attemptId, pcmPath, proc, parser, cpu: forceCpu });
-    };
-    const settleFail = (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
+    const spawnedAt = Date.now();
+    let slaTimer = null, hardTimer = null;
+    const clearTimers = () => {
+      if (slaTimer) clearTimeout(slaTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      slaTimer = hardTimer = null;
     };
 
-    // ── 엄격한 NDJSON 파서 (PLAN.md Phase 2-2) ──
+    // 종료 처리는 여기 한 곳에서만 한다 (P1-2)
+    let settled = false;
+    function finalize(kind, payload) {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      if (kind === "ok") resolve(payload || attempt);
+      else reject(payload);
+    }
+
     const parser = createStreamParser({
       onReady: () => {
-        if (ready) return;
-        ready = true;
-        clearTimers();
+        if (attempt.ready) return;
+        attempt.ready = true;
+        attempt.terminal = "ready";
         const elapsed = Date.now() - spawnedAt;
-        console.log(`[System] whisper-stream readiness ${elapsed}ms (SLA ${READY_SLA_MS}ms)`);
-        pendingErrors.length = 0;
+        console.log(`[System] readiness ${elapsed}ms (attempt ${attemptId})`);
+        attempt.pendingErrors.length = 0;
         broadcast("stt-ready", { elapsedMs: elapsed, cpu: forceCpu, attemptId });
-        settleOk();
+        finalize("ok");
       },
-      onWindow: (w) => {
-        // raw observation. 표시용 텍스트는 여기서 만든다 (필터는 표시 계층에서만 — §2-3)
-        for (const seg of w.segments) {
-          const text = (seg.text || "").trim();
-          if (!text) continue;
-          const entry = {
-            time: kstISO(),
-            text,
-            source: "realtime",
-            part: part.index,
-            t0_sample: seg.t0_sample,
-            t1_sample: seg.t1_sample,
-          };
-          realtimeLines.push(entry);
-          if (text.length >= 2 && !isHallucination(text)) {
-            broadcast("transcript", { line: entry });
-          }
-        }
-      },
+      onWindow: (w) => recordObservation(part, w),
       onStats: (st) => {
-        // stats 는 transcript/observation 으로 저장하지 않는다
-        console.log(`[System] part ${part.index} stats: captured=${st.captured_samples} queued=${st.queued_samples} written=${st.written_samples} ok=${st.ok}`);
+        console.log(`[System] part ${part.index} stats: captured=${st.captured_samples} written=${st.written_samples} ok=${st.ok}`);
       },
-      onParseError: (e) => {
-        console.error(`[System] stdout 파싱 실패 (${e.reason}): ${e.line}`);
-      },
+      onParseError: (e) => console.error(`[System] stdout 파싱 실패 (${e.reason}): ${e.line}`),
     });
+    attempt.parser = parser;
+
+    let proc;
+    try {
+      proc = spawn(WHISPER_STREAM, args, { cwd: __dirname, env: childEnv });
+    } catch (err) {
+      attempt.spawnError = err;
+      finalize("fail", new Error(`whisper-stream 실행 실패: ${err.message}`));
+      return;
+    }
+    attempt.proc = proc;
+    whisperStreamProc = proc;
 
     slaTimer = setTimeout(() => {
-      if (!ready) {
-        const msg = `실시간 STT 준비가 ${READY_SLA_MS / 1000}초를 넘겼습니다 (모델 로딩 중)`;
-        console.log(`[System] ${msg}`);
-        broadcast("recording-error", { message: msg, severity: "warn", attemptId });
+      if (!attempt.ready) {
+        broadcast("recording-error", {
+          message: `실시간 STT 준비가 ${READY_SLA_MS / 1000}초를 넘겼습니다 (모델 로딩 중)`,
+          severity: "warn", attemptId,
+        });
       }
     }, READY_SLA_MS);
 
     hardTimer = setTimeout(() => {
-      if (!ready) {
-        const msg = `실시간 STT가 ${READY_HARD_TIMEOUT_MS / 1000}초 안에 준비되지 않았습니다`;
-        console.error(`[System] ${msg}`);
+      if (!attempt.ready) {
+        console.error(`[System] readiness 타임아웃 — SIGKILL (attempt ${attemptId})`);
         proc.kill("SIGKILL");
       }
     }, READY_HARD_TIMEOUT_MS);
 
-    proc.stdout.on("data", (chunk) => parser.push(chunk));
+    proc.stdout.on("data", (c) => parser.push(c));
 
     proc.stderr.on("data", (chunk) => {
       const msg = chunk.toString().trim();
       if (!msg) return;
       console.log(`[whisper-stream] ${msg}`);
-
       if (/\berror\b:/i.test(msg) || /failed to/i.test(msg)) {
         const line = msg.split("\n")[0];
-        if (ready) {
+        if (attempt.ready) {
           broadcast("recording-error", { message: `실시간 STT: ${line}`, severity: "error", attemptId });
         } else {
-          pendingErrors.push(line);
-          console.log(`[System] attempt ${attemptId} 오류 보관: ${line}`);
+          attempt.pendingErrors.push(line);
         }
       }
       if (/capture device/i.test(msg)) {
@@ -290,120 +317,191 @@ function startWhisperStream(opts = {}) {
       }
     });
 
-    proc.on("close", (code, signal) => {
-      clearTimers();
-      parser.end(); // 개행 없이 남은 마지막 줄도 검사
-      const alive = Date.now() - spawnedAt;
-      console.log(`[System] whisper-stream 종료 (code ${code}, signal ${signal}, 생존 ${alive}ms, readiness ${ready ? "도달" : "미도달"})`);
+    proc.on("error", (err) => {
+      // spawn 실패. 이 attempt 는 여기서 끝이며 close 에서 재시도하지 않는다.
+      attempt.spawnError = err;
+      attempt.terminal = attempt.terminal || "failed";
       if (whisperStreamProc === proc) whisperStreamProc = null;
-
-      // readiness 전 종료면 실패다 (code 0 이어도 — §2-1의 교훈)
-      if (!ready) {
-        if (!forceCpu) {
-          console.log(`[System] attempt ${attemptId} readiness 전 종료 — CPU(-ng)로 1회 재시도`);
-          broadcast("recording-error", {
-            message: "실시간 STT가 준비 전에 종료돼 CPU 모드로 재시도합니다",
-            severity: "warn",
-            attemptId,
-          });
-          // 실패한 attempt 의 PCM 은 채택하지 않는다. 남아 있으면 지운다.
-          try { if (fs.existsSync(pcmPath)) fs.unlinkSync(pcmPath); } catch (_) {}
-          startWhisperStream({ forceCpu: true, part }).then(settleOk_forward, settleFail);
-        } else {
-          const detail = pendingErrors.length ? ` / ${pendingErrors[0]}` : "";
-          settleFail(new Error(`실시간 STT가 CPU 재시도에서도 준비 전에 종료됐습니다 (code ${code}${detail})`));
-        }
-      }
+      finalize("fail", new Error(`whisper-stream 실행 실패: ${err.message}`));
     });
 
-    // CPU 재시도 결과를 이 Promise 로 그대로 전달한다
-    function settleOk_forward(res) {
-      if (settled) return;
-      settled = true;
-      resolve(res);
-    }
-
-    proc.on("error", (err) => {
+    proc.on("close", (code, signal) => {
       clearTimers();
+      parser.end();
+      const alive = Date.now() - spawnedAt;
       if (whisperStreamProc === proc) whisperStreamProc = null;
-      settleFail(new Error(`whisper-stream 실행 실패: ${err.message}`));
+
+      attempt.result = {
+        exitCode: code, signal,
+        forcedKill: !!attempt.forcedKill,
+        stats: parser.stats, statsCount: parser.statsCount, parseErrors: parser.parseErrors,
+      };
+      console.log(`[System] whisper-stream 종료 (attempt ${attemptId}, code ${code}, signal ${signal}, ${alive}ms, ready=${attempt.ready})`);
+
+      if (attempt.closeResolve) attempt.closeResolve(attempt.result);
+
+      // ① spawn error 로 이미 끝난 attempt → 재시도하지 않는다 (고아 방지)
+      if (attempt.spawnError) return;
+
+      // ② readiness 전 종료
+      if (!attempt.ready) {
+        attempt.terminal = "failed";
+        try { if (fs.existsSync(pcmPath)) fs.unlinkSync(pcmPath); } catch (_) {}
+        if (!forceCpu && !settled) {
+          console.log(`[System] attempt ${attemptId} readiness 전 종료 — CPU 재시도`);
+          broadcast("recording-error", {
+            message: "실시간 STT가 준비 전에 종료돼 CPU 모드로 재시도합니다",
+            severity: "warn", attemptId,
+          });
+          // 재시도 결과를 그대로 상위로 전달한다 (원본 attempt 를 resolve 하면 안 된다)
+          startAttempt(part, { forceCpu: true }).then(
+            (a) => finalize("ok", a),
+            (e) => finalize("fail", e),
+          );
+        } else {
+          const detail = attempt.pendingErrors.length ? ` / ${attempt.pendingErrors[0]}` : "";
+          finalize("fail", new Error(`실시간 STT가 준비 전에 종료됐습니다 (code ${code}${detail})`));
+        }
+        return;
+      }
+
+      // ③ readiness 이후 종료 — 우리가 요청한 것이 아니면 녹음이 끊긴 것이다 (P1-1)
+      if (!attempt.stopRequested) {
+        console.error(`[System] part ${part.index} 녹음 프로세스가 예기치 않게 종료됨`);
+        onCaptureLost(part, `녹음 프로세스가 예기치 않게 종료됐습니다 (code ${code}, signal ${signal})`);
+      }
     });
   });
 }
 
+// readiness 이후 캡처가 끊긴 경우: 조용히 두지 않고 즉시 실패 상태로 전환한다.
+function onCaptureLost(part, message) {
+  if (part.status === "recording") {
+    part.status = "rejected";
+    part.reasons = [message];
+    if (part.activeAttempt && part.activeAttempt.result) {
+      part.stopResult = part.activeAttempt.result;
+      part.stats = part.activeAttempt.result.stats;
+    }
+  }
+  if (currentPart === part) currentPart = null;
+  setState(S.FAILED);
+  broadcast("recording-error", { message: `${message} — 녹음이 중단됐습니다.`, severity: "error" });
+}
+
 // SIGTERM 후 정상 종료를 기다리는 시간.
-// whisper-stream 은 writer drain 에 최대 5초를 쓴다(§2-12). 3초 만에 SIGKILL 하면
-// stats·exit 7·write_error 를 받기 전에 죽어 녹음 무결성을 판정할 수 없다.
+// whisper-stream 은 writer drain 에 최대 5초를 쓴다(§2-12).
 const STREAM_GRACE_MS = 8000;
 
-function stopWhisperStream(part) {
+// 전역 whisperStreamProc 이 아니라 **그 part 의 attempt** 를 종료한다.
+function stopAttempt(attempt) {
   return new Promise((resolve) => {
-    const parser = part && part.parser;
-    const done = (r) => resolve({
-      ...r,
-      stats: parser ? parser.stats : null,
-      statsCount: parser ? parser.statsCount : 0,
-      statsParseError: parser ? parser.parseErrors : [],
-    });
-
-    if (!whisperStreamProc) { done({ exitCode: null, signal: null, forcedKill: false }); return; }
-
-    const proc = whisperStreamProc;
-    let forcedKill = false;
+    if (!attempt || !attempt.proc || attempt.result) {
+      resolve(attempt && attempt.result ? attempt.result : { exitCode: null, signal: null, forcedKill: false, stats: null, statsCount: 0, parseErrors: [] });
+      return;
+    }
+    attempt.stopRequested = true;
+    attempt.closeResolve = (r) => resolve(r);
 
     const timer = setTimeout(() => {
-      if (whisperStreamProc === proc) {
-        forcedKill = true;
-        console.error(`[System] whisper-stream 이 ${STREAM_GRACE_MS}ms 안에 종료되지 않음 — SIGKILL`);
-        proc.kill("SIGKILL");
+      if (!attempt.result) {
+        attempt.forcedKill = true;
+        console.error(`[System] attempt ${attempt.attemptId} 가 ${STREAM_GRACE_MS}ms 안에 종료되지 않음 — SIGKILL`);
+        attempt.proc.kill("SIGKILL");
       }
     }, STREAM_GRACE_MS);
 
-    proc.on("close", (code, signal) => {
-      clearTimeout(timer);
-      // close 핸들러 순서상 parser.end() 는 startWhisperStream 쪽에서 이미 호출된다.
-      // 여기서는 그 결과만 읽는다.
-      setImmediate(() => done({ exitCode: code, signal, forcedKill }));
-    });
+    const orig = attempt.closeResolve;
+    attempt.closeResolve = (r) => { clearTimeout(timer); orig(r); };
 
-    proc.kill("SIGTERM");
+    attempt.proc.kill("SIGTERM");
   });
+}
+
+// ─── raw observation 기록 (PLAN.md §3-1) ────────────
+// window 를 **원본 그대로** 보존하고 절대 샘플 위치를 함께 적는다.
+// 절대 위치 = part.sampleOffset + part 내부 상대 위치.
+function recordObservation(part, w) {
+  const off = part.sampleOffset;
+  const obs = {
+    type: "observation",
+    part: part.index,
+    part_sample_offset: off,
+    window: {
+      ...w,
+      absolute_t_start_sample: off + w.t_start_sample,
+      absolute_t_end_sample: off + w.t_end_sample,
+      segments: w.segments.map((seg) => ({
+        ...seg,
+        absolute_t0_sample: off + seg.t0_sample,
+        absolute_t1_sample: off + seg.t1_sample,
+      })),
+    },
+  };
+  try {
+    fs.appendFileSync(part.observationPath, JSON.stringify(obs) + "\n", "utf-8");
+  } catch (err) {
+    console.error(`[System] observation 기록 실패: ${err.message}`);
+  }
+
+  // 표시용 (필터는 표시 계층에서만 — §2-3)
+  for (const seg of w.segments) {
+    const text = seg.text.trim();
+    if (!text) continue;
+    const entry = {
+      time: kstISO(), text, source: "realtime", part: part.index,
+      absolute_t0_sample: off + seg.t0_sample,
+      absolute_t1_sample: off + seg.t1_sample,
+    };
+    realtimeLines.push(entry);
+    if (text.length >= 2 && !isHallucination(text)) broadcast("transcript", { line: entry });
+  }
 }
 
 // ─── part 단위 캡처 (PLAN.md Phase 3) ───────────────
 
-// part 번호는 단조 증가한다. 실패한 번호도 재사용하지 않는다.
 async function beginPart() {
+  const index = nextPartIndex++;
   const part = {
-    index: nextPartIndex++,
+    index,
+    attempts: [],
+    activeAttempt: null,
     attemptId: null,
     pcmPath: null,
-    wavPath: path.join(currentMeetingDir, `part_${String(nextPartIndex - 1).padStart(3, "0")}.wav`),
+    wavPath: path.join(currentMeetingDir, `part_${String(index).padStart(3, "0")}.wav`),
+    observationPath: path.join(sessionWorkDir, `part_${String(index).padStart(3, "0")}.observations.jsonl`),
     status: "recording",
     stats: null,
     stopResult: null,
     sampleOffset: nextSampleOffset(),
-    parser: null,
+    reasons: [],
   };
   parts.push(part);
   currentPart = part;
 
-  broadcast("status", { preparing: true, part: part.index });
-
-  const res = await startWhisperStream({ part });
-  part.attemptId = res.attemptId;
-  part.pcmPath = res.pcmPath;
-  part.parser = res.parser;
-
-  broadcast("status", { preparing: false, part: part.index });
-  return part;
+  try {
+    const attempt = await startAttempt(part);
+    part.attemptId = attempt.attemptId;
+    part.pcmPath = attempt.pcmPath;
+    part.activeAttempt = attempt;
+    return part;
+  } catch (err) {
+    // 실패한 part 를 recording 상태로 남기면 최종 검사에서 빠진다 (P1-3)
+    part.status = "rejected";
+    part.reasons = [err.message];
+    const last = part.attempts[part.attempts.length - 1];
+    if (last && last.result) part.stopResult = last.result;
+    if (currentPart === part) currentPart = null;
+    throw err;
+  }
 }
 
-// close 이후 채택 판정 → 통과한 경우에만 WAV 변환
 async function finishPart(part) {
-  if (!part || part.status !== "recording") return part;
+  if (!part) return part;
+  if (part.status !== "recording") return part;   // 이미 rejected 면 다시 변환하지 않는다
 
-  const stopResult = await stopWhisperStream(part);
+  part.status = "finishing";   // 중복 finish 방지
+  const stopResult = await stopAttempt(part.activeAttempt);
   part.stopResult = stopResult;
   part.stats = stopResult.stats;
 
@@ -411,7 +509,7 @@ async function finishPart(part) {
     stopResult,
     stats: stopResult.stats,
     statsCount: stopResult.statsCount,
-    parseErrors: stopResult.statsParseError,
+    parseErrors: stopResult.parseErrors,
     pcmPath: part.pcmPath,
   });
 
@@ -426,8 +524,6 @@ async function finishPart(part) {
     return part;
   }
 
-  // 여기까지 통과한 경우에만 변환한다.
-  // 원본 .f32 는 지우지 않는다 — 변환·검증 실패 시 복구 가능해야 한다.
   try {
     await convertPcmToWav(part.pcmPath, part.wavPath);
     const frames = wavFrameCount(part.wavPath);
@@ -441,7 +537,7 @@ async function finishPart(part) {
     part.reasons = [err.message];
     console.error(`[System] part ${part.index} 변환 실패: ${err.message}`);
     broadcast("recording-error", {
-      message: `part ${part.index} WAV 변환 실패 — ${err.message} (원본 PCM은 ${part.pcmPath} 에 남아 있습니다)`,
+      message: `part ${part.index} WAV 변환 실패 — ${err.message} (원본 PCM: ${part.pcmPath})`,
       severity: "error",
     });
   }
@@ -632,6 +728,8 @@ ${text}`;
 // ─── API: 상태 확인 ─────────────────────────────────
 app.get("/api/status", (req, res) => {
   res.json({
+    state: sessionState,
+    preparing: sessionState === S.PREPARING,
     isRecording,
     isPaused,
     currentMeetingDir,
@@ -646,7 +744,10 @@ app.get("/api/status", (req, res) => {
 
 // ─── API: 녹음 시작 ─────────────────────────────────
 app.post("/api/start", async (req, res) => {
-  if (isRecording && !isPaused) return res.status(400).json({ error: "이미 녹음 중" });
+  // 상태 전이를 **비동기 작업 시작 전에** 한다. 그래야 두 번째 요청이 409 로 막힌다.
+  if (sessionState !== S.IDLE && sessionState !== S.FAILED) {
+    return reject409(res, [S.IDLE, S.FAILED]);
+  }
 
   if (!fs.existsSync(WHISPER_CLI)) {
     return res.status(500).json({ error: `whisper-cli를 찾을 수 없습니다: ${WHISPER_CLI}` });
@@ -655,9 +756,10 @@ app.post("/api/start", async (req, res) => {
     return res.status(500).json({ error: `정밀 STT 모델을 찾을 수 없습니다: ${CLI_MODEL}` });
   }
 
+  setState(S.PREPARING, { part: 0 });
+
   // 새 세션
-  currentMeetingDir = path.join(MEETINGS_DIR, kstDirName());
-  fs.mkdirSync(currentMeetingDir, { recursive: true });
+  currentMeetingDir = createMeetingDir();
   sessionWorkDir = fs.mkdtempSync(path.join(WORK_ROOT, "s-"));
   realtimeLines = [];
   transcriptLines = [];
@@ -684,65 +786,68 @@ app.post("/api/start", async (req, res) => {
     await beginPart();
   } catch (err) {
     console.error(`[System] 녹음 시작 실패: ${err.message}`);
-    isRecording = false;
-    isPaused = false;
     currentPart = null;
-    broadcast("status", { isRecording: false, isPaused: false, preparing: false });
+    setState(S.FAILED);
     return res.status(500).json({ error: `녹음을 시작할 수 없습니다: ${err.message}` });
   }
 
-  isRecording = true;
-  isPaused = false;
-
-  broadcast("status", { isRecording: true, isPaused: false });
-  res.json({ ok: true, meetingDir: currentMeetingDir });
+  setState(S.RECORDING);
+  res.json({ ok: true, meetingDir: currentMeetingDir, state: sessionState });
 });
 
 // ─── API: 일시정지 ──────────────────────────────────
 app.post("/api/pause", async (req, res) => {
-  if (!isRecording || isPaused) {
-    return res.status(400).json({ error: "녹음 중이 아니거나 이미 일시정지됨" });
-  }
+  if (sessionState !== S.RECORDING) return reject409(res, [S.RECORDING]);
 
-  isPaused = true;
+  setState(S.PAUSING);
   const part = await finishPart(currentPart);
   currentPart = null;
 
-  broadcast("status", { isRecording: true, isPaused: true });
-  res.json({ ok: true, part: { index: part.index, status: part.status, reasons: part.reasons || [] } });
+  if (part && part.status === "rejected") {
+    setState(S.FAILED);
+    return res.status(500).json({
+      error: `part ${part.index} 녹음 무결성 실패`,
+      part: { index: part.index, status: part.status, reasons: part.reasons },
+    });
+  }
+
+  setState(S.PAUSED);
+  res.json({ ok: true, part: part ? { index: part.index, status: part.status } : null, state: sessionState });
 });
 
 // ─── API: 재개 ──────────────────────────────────────
 app.post("/api/resume", async (req, res) => {
-  if (!isRecording || !isPaused) {
-    return res.status(400).json({ error: "일시정지 상태가 아닙니다" });
-  }
+  if (sessionState !== S.PAUSED) return reject409(res, [S.PAUSED]);
+
+  setState(S.PREPARING, { part: nextPartIndex });
 
   // start 와 동일하게 readiness 를 기다린 뒤에만 재개로 표시한다
   try {
     await beginPart();
   } catch (err) {
     console.error(`[System] 재개 실패: ${err.message}`);
-    broadcast("status", { isRecording: true, isPaused: true, preparing: false });
-    return res.status(500).json({ error: `재개할 수 없습니다: ${err.message}` });
+    // beginPart 가 이미 part 를 rejected 로 확정했다. 회의는 더 이상 성공할 수 없다.
+    setState(S.FAILED);
+    return res.status(500).json({ error: `재개할 수 없습니다: ${err.message}`, state: sessionState });
   }
 
-  isPaused = false;
-  broadcast("status", { isRecording: true, isPaused: false });
-  res.json({ ok: true });
+  setState(S.RECORDING);
+  res.json({ ok: true, state: sessionState });
 });
 
 // ─── API: 녹음 종료 → 정밀 STT → Gemini 병합 ──────
 app.post("/api/stop", async (req, res) => {
-  if (!isRecording) return res.status(400).json({ error: "녹음 중이 아닙니다" });
+  if (![S.RECORDING, S.PAUSED, S.FAILED].includes(sessionState)) {
+    return reject409(res, [S.RECORDING, S.PAUSED, S.FAILED]);
+  }
 
-  isRecording = false;
+  const wasFailed = sessionState === S.FAILED;
+  setState(S.STOPPING);
 
-  if (!isPaused && currentPart) {
+  if (currentPart) {
     await finishPart(currentPart);
   }
   currentPart = null;
-  isPaused = false;
 
   // ① 실시간 STT 결과 저장
   const realtimeText = realtimeLines.map((l) => l.text).join("\n");
@@ -752,7 +857,20 @@ app.post("/api/stop", async (req, res) => {
 
   // ── part 채택 결과 정리 (PLAN.md Phase 3-3~3-6) ──
   const accepted = acceptedParts();
-  const rejected = parts.filter((p) => p.status === "rejected");
+  // "rejected 가 없음" 이 아니라 "**전부 accepted**" 여야 한다.
+  // recording/finishing 처럼 accepted 가 아닌 상태가 남아 있어도 실패다.
+  const notAccepted = parts.filter((p) => p.status !== "accepted");
+
+  // observation JSONL 을 회의 폴더로 보존한다
+  for (const p of parts) {
+    try {
+      if (p.observationPath && fs.existsSync(p.observationPath)) {
+        fs.copyFileSync(p.observationPath, path.join(currentMeetingDir, path.basename(p.observationPath)));
+      }
+    } catch (err) {
+      console.error(`[System] observation 보존 실패 (part ${p.index}): ${err.message}`);
+    }
+  }
 
   // part 별 무결성 기록을 남긴다
   fs.writeFileSync(
@@ -775,21 +893,21 @@ app.post("/api/stop", async (req, res) => {
 
   // **실패한 part 를 조용히 빼고 정상 완료로 표시하지 않는다.**
   // 사용자가 실제로 말한 구간이 사라진 것이므로 회의 결과를 무결성 실패로 처리한다.
-  if (rejected.length > 0) {
-    const msg = `녹음 무결성 실패 — part ${rejected.map((p) => p.index).join(", ")} 를 사용할 수 없습니다`;
+  if (parts.length === 0) {
+    setState(S.IDLE);
+    return res.status(400).json({ error: "녹음된 파일이 없습니다" });
+  }
+
+  if (notAccepted.length > 0 || wasFailed) {
+    const msg = `녹음 무결성 실패 — part ${notAccepted.map((p) => `${p.index}(${p.status})`).join(", ") || "없음"}`;
     console.error(`[System] ${msg}`);
-    broadcast("status", { isRecording: false, isPaused: false });
+    setState(S.FAILED);
     broadcast("recording-error", { message: `${msg}. 원본 PCM은 ${sessionWorkDir} 에 남아 있습니다.`, severity: "error" });
     return res.status(500).json({
       error: msg,
       parts: parts.map((p) => ({ index: p.index, status: p.status, reasons: p.reasons || [] })),
       workDir: sessionWorkDir,
     });
-  }
-
-  if (accepted.length === 0) {
-    broadcast("status", { isRecording: false, isPaused: false });
-    return res.status(400).json({ error: "녹음된 파일이 없습니다" });
   }
 
   const partWavs = accepted.map((p) => p.wavPath);
@@ -825,8 +943,8 @@ app.post("/api/stop", async (req, res) => {
     const durationSec = Math.floor(stat.size / (16000 * 2));
     console.log(`[System] 녹음 완료: ${(stat.size / 1024 / 1024).toFixed(1)}MB, ~${durationSec}초`);
 
-    broadcast("status", { isRecording: false, isPaused: false });
-    res.json({ ok: true, duration: durationSec, fileSize: stat.size });
+    setState(S.IDLE);
+    res.json({ ok: true, duration: durationSec, fileSize: stat.size, parts: parts.length });
 
     // ─── 백그라운드 파이프라인 ───
     // STEP 1: 정밀 STT

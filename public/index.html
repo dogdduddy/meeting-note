@@ -442,13 +442,15 @@ function connectWS() {
         }
         break;
       case "status":
+        if (typeof data.state === "string") currentServerState = data.state;
         if (typeof data.preparing === "boolean") {
           if (data.preparing) {
-            showWarning(`녹음 준비 중… (part ${data.part}) — 준비가 끝나야 녹음이 시작됩니다`);
+            showWarning("녹음 준비 중… 준비가 끝나야 녹음이 시작됩니다");
           } else {
             hideWarning();
           }
         }
+        syncButtons();
         break;
       case "stt-ready":
         // 준비가 끝났으므로 "느림" 경고를 해제한다
@@ -936,6 +938,24 @@ function updateTimer() {
 }
 function showError(msg) { const b = document.getElementById("errorBanner"); b.textContent = msg; b.classList.add("visible"); }
 function hideError() { document.getElementById("errorBanner").classList.remove("visible"); }
+// 서버 상태에 맞춰 버튼을 잠근다. fetch 를 보내기 전에 즉시 disable 해서
+// 더블클릭으로 두 세션이 만들어지는 것을 막는다 (서버도 409 로 막지만 이중 방어).
+let currentServerState = "idle";
+function lockControls() {
+  ["btnStart", "btnPause", "btnResume", "btnStop"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = true;
+  });
+}
+function syncButtons() {
+  const st = currentServerState;
+  const set = (id, enabled) => { const el = document.getElementById(id); if (el) el.disabled = !enabled; };
+  set("btnStart", st === "idle" || st === "failed");
+  set("btnPause", st === "recording");
+  set("btnResume", st === "paused");
+  set("btnStop", st === "recording" || st === "paused" || st === "failed");
+}
+
 function showWarning(msg) { const b = document.getElementById("warnBanner"); b.textContent = msg; b.classList.add("visible"); }
 function hideWarning() { document.getElementById("warnBanner").classList.remove("visible"); }
 function escapeHtml(str) { const d = document.createElement("div"); d.textContent = str; return d.innerHTML; }
