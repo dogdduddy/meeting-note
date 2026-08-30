@@ -164,6 +164,52 @@ t("파싱 실패가 있으면 거부", () => {
   assert.ok(!v.accepted);
 });
 
+console.log("\n[2b] 신호 게이트 (digital zero / NaN / 약한 신호)");
+
+const SIG_OK = { ...OK_STATS, signal_nonzero_samples: 900, signal_nonfinite_samples: 0, signal_peak_abs: 0.12, signal_rms: 0.03 };
+
+t("신호 있으면 accepted", () => {
+  const v = evaluatePart({ stopResult: okStop, stats: SIG_OK, statsCount: 1, parseErrors: [], pcmPath });
+  assert.ok(v.accepted, v.reasons.join(" / "));
+  assert.strictEqual((v.warnings || []).length, 0);
+});
+
+t("3초 이상인데 전 샘플 digital zero → 거부", () => {
+  const zero = { ...SIG_OK, captured_samples: 60000, queued_samples: 60000, written_samples: 60000,
+                 signal_nonzero_samples: 0, signal_peak_abs: 0, signal_rms: 0 };
+  const big = path.join(tmp, "zero.f32");
+  fs.writeFileSync(big, Buffer.alloc(60000 * 4));
+  const v = evaluatePart({ stopResult: okStop, stats: zero, statsCount: 1, parseErrors: [], pcmPath: big });
+  assert.ok(!v.accepted);
+  assert.ok(v.reasons.some((r) => r.includes("신호가 없습니다")), v.reasons.join(" / "));
+});
+
+t("3초 미만이면 digital zero 여도 거부하지 않는다", () => {
+  const shortZero = { ...SIG_OK, captured_samples: 1000, queued_samples: 1000, written_samples: 1000,
+                      signal_nonzero_samples: 0, signal_peak_abs: 0, signal_rms: 0 };
+  const v = evaluatePart({ stopResult: okStop, stats: shortZero, statsCount: 1, parseErrors: [], pcmPath });
+  assert.ok(v.accepted, v.reasons.join(" / "));
+});
+
+t("NaN/Inf 샘플 → 거부", () => {
+  const bad = { ...SIG_OK, signal_nonfinite_samples: 3 };
+  const v = evaluatePart({ stopResult: okStop, stats: bad, statsCount: 1, parseErrors: [], pcmPath });
+  assert.ok(!v.accepted);
+  assert.ok(v.reasons.some((r) => r.includes("NaN/Inf")));
+});
+
+t("약한 신호는 거부하지 않고 경고", () => {
+  const low = { ...SIG_OK, signal_peak_abs: 0.0002 };
+  const v = evaluatePart({ stopResult: okStop, stats: low, statsCount: 1, parseErrors: [], pcmPath });
+  assert.ok(v.accepted, v.reasons.join(" / "));
+  assert.ok(v.warnings.some((w) => w.includes("매우 약합니다")), JSON.stringify(v.warnings));
+});
+
+t("level 이벤트 파싱", () => {
+  const p = parseAll('{"type":"level","written_samples":48000,"signal_nonzero_samples":0,"signal_peak_abs":0,"signal_rms":0}\n');
+  assert.strictEqual(p.parseErrors.length, 0);
+});
+
 console.log("\n[3] part offset 누적");
 
 t("accepted part 들의 written_samples 누적", () => {
@@ -224,7 +270,13 @@ console.log("\n[4] f32 → WAV 변환");
   console.log("\n[6] API — 바이너리/모델 부재 시 녹음 성공을 반환하지 않음");
 
   await ta("STREAM_MODEL 이 없으면 /api/start 가 실패한다", async () => {
-    const port = 3789;
+    // 고정 포트는 이전 실행의 잔여 프로세스와 충돌한다
+    const net = require("net");
+    const port = await new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.listen(0, "127.0.0.1", () => { const p = srv.address().port; srv.close(() => resolve(p)); });
+      srv.on("error", reject);
+    });
     const env = {
       ...process.env,
       PORT: String(port),

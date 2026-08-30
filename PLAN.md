@@ -477,9 +477,16 @@ while (is_running) {
 | iteration 겹침 | iter 0~3 은 `t_start_sample` 이 **0으로 고정**, iter 4부터 이동 | 같은 구간을 반복 처리한다 → **§3-1 observation/canonical 분리가 실제로 필요하다는 직접 증거** |
 | **환각** | **19개 윈도우 전부 `-감사합니다.` (100%)** | 아래 |
 
-> **§2-7의 기대는 틀렸다.** "VAD 모드는 `no_context` 라 환각 전파가 줄어들 것"이라고 적었으나,
-> 무음 40초에서 **19/19 전부 환각**이 나왔다. 빈도로도 sliding-window(§2-2: 90초에 30회 ≈ 20회/분)보다
-> **높다**(40초에 19회 ≈ 28회/분). **VAD 모드는 환각 대책이 아니다.**
+> **⚠ 정정 (2026-08-30, §2-13):** 아래 "19/19 환각" 은 **digital-zero PCM 에 대한 결과**였다.
+> 그 시점의 마이크 캡처는 전 샘플이 0이었다(§2-13). 정확한 표현은:
+>
+> **digital-zero PCM 에서 19/19 윈도우가 `-감사합니다.` 로 환각했다.**
+> **실제 조용한 방의 아날로그 마이크 입력에 대한 VAD 환각률은 아직 미측정이다.**
+>
+> readiness·콜백 지연·샘플 카운터 측정은 입력 신호와 무관하므로 **여전히 유효하다.**
+
+> **§2-7의 기대는 (적어도 digital-zero 입력에서는) 맞지 않았다.** "VAD 모드는 `no_context` 라
+> 환각 전파가 줄어들 것"이라고 적었으나 무음 40초에서 19/19 전부 환각이 나왔다.
 >
 **`-vth` 의 의미 — 튜닝 방향을 반대로 잡을 뻔했다 (외부 평가 지적, 소스로 확인):**
 
@@ -657,6 +664,80 @@ sink 가 영구 블로킹되면 `stop_pcm_out()` 의 `join()` 이 돌아오지 �
 | 모델 로딩 중 SIGTERM | 로딩 후 잠깐 캡처를 시작할 수 있었다 → 초기화 직후 종료 플래그 확인 |
 | `fflush`/`fclose` 실패 | `ok=false` 만 되고 `write_error` 는 false 로 남았다 → `m_werror` 도 세운다 |
 | 콜백 계측 | `cb_count` / `cb_max_us` / `cb_avg_us` 를 stats 에 포함 (위 표의 근거) |
+
+### 2-13. 마이크 pause/resume 실측 (2026-08-30) — 구조 통과, 신호 실패
+
+2 part × 35초, 사이 5초 일시정지. 회의 폴더 `meetings/20260830_202321`
+(**문제 증거이므로 원인 확정 전까지 삭제하지 않는다**).
+
+**통과 — 캡처 시간축·파일 크기·part offset·pause 제외:**
+
+| 항목 | part 0 | part 1 |
+|---|---|---|
+| status / exit / signal / forcedKill | accepted / 0 / null / false | accepted / 0 / null / false |
+| statsCount / parse error | 1 / 0 | 1 / 0 |
+| captured = queued = written | **562,176** | **563,200** |
+| PCM bytes = written × 4 | 2,248,704 ✅ | 2,252,800 ✅ |
+| WAV frames = written | ✅ | ✅ |
+| sampleOffset | 0 | **562,176** (= part0.written) ✅ |
+| observation `part_sample_offset` | 0 | 562,176 ✅ |
+| absolute = offset + relative | 12/12 ✅ | 12/12 ✅ |
+| 활성 벽시계 vs 녹음 | 35.00s / 35.14s (+0.4%) | 35.00s / 35.20s (+0.57%) |
+| cb_max | 134.0µs | 201.9µs |
+
+`full.wav` 1,125,376 프레임 = 562,176 + 563,200 정확히 일치.
+part 1 첫 absolute(562,304) > part 0 마지막(559,104) — **5초 일시정지 공백은 오디오에 포함되지 않았다**.
+회의 폴더에 `.f32` 없음(로컬 작업 경로에만), 최종 상태 `idle`, 서버 로그 예외 없음, 잔여 프로세스 0.
+
+**실패 — 실제 마이크 신호:**
+
+```
+full.wav : 1,125,376 샘플 / RMS 0.0 / peak 0
+part PCM : 0 이 아닌 샘플 0개
+```
+
+**전 샘플이 digital zero** 다. 조용한 것이 아니라 값이 0이다.
+`precise.txt`·`merged.txt` 가 0바이트인 이유이고, `realtime.txt` 의 `-감사합니다.` 반복은 무음 환각이다.
+서버를 거치지 않고 whisper-stream 을 직접 실행해도 같다 — SDL 은 `MacBook Pro 마이크` 를 열고
+16kHz/mono 협상까지 성공하는데 샘플이 전부 0이다.
+
+| 항목 | 상태 |
+|---|---|
+| macOS 마이크 권한 | **유력한 원인이나 아직 미확정** (TCC 가 거부 대신 무음을 주는 동작) |
+| 하드웨어 입력 레벨 | 미확인 — 시스템 설정 → 사운드 → 입력에서 확인 필요 |
+| 실행 호스트 앱 권한 | 미확인 — CLI 바이너리가 아니라 이를 실행한 호스트 앱에 귀속된다 |
+| **30분 end-to-end** | **보류.** digital-zero 로 30분을 돌리면 시간축은 재도 녹음은 검증되지 않는다 |
+
+**이전 마이크 측정들도 같은 상태였을 가능성이 높다.** §2-10·§2-12 의 `-감사합니다.` 결과는
+digital-zero 입력에 대한 것으로 다시 읽어야 한다(§2-10 정정 주석 참조).
+readiness·콜백 지연·카운터 일치는 입력 신호와 무관하므로 유효하다.
+
+### 2-14. no-signal 게이트 (2026-08-30)
+
+이번 실측에서 **구조 조건이 전부 정상이라 서버가 digital-zero PCM 을 accepted 로 처리했다.**
+실제 회의에서 같은 일이 생기면 회의 전체를 잃는다. 제품에 게이트를 넣었다.
+
+**whisper-stream — 신호 지표를 writer thread 에서 계산한다** (오디오 콜백이 아니다):
+
+```json
+{"type":"stats", …, "signal_nonzero_samples":0, "signal_nonfinite_samples":0,
+ "signal_peak_abs":0.00000000, "signal_rms":0.00000000}
+{"type":"level","written_samples":51200,"signal_nonzero_samples":0,"signal_peak_abs":0.0,"signal_rms":0.0}
+```
+
+`level` 은 **1초 간격**으로 나간다 — 긴 회의를 끝낸 뒤에야 무신호를 알면 늦다.
+
+**서버 채택 규칙:**
+
+| 조건 | 판정 |
+|---|---|
+| `signal_nonfinite_samples > 0` | **rejected** (NaN/Inf) |
+| `written_samples ≥ 3초` 이고 `signal_nonzero_samples === 0` | **rejected** (마이크 입력 없음) |
+| 3초 미만의 digital zero | 판정하지 않음 (우연히 0일 수 있다) |
+| `0 < peak < 0.001` | **경고만** (`low-signal`). hard reject 하지 않는다 |
+
+`level` 이벤트로 3초 내에 UI 에 *"마이크 입력 신호가 감지되지 않습니다"* 를 띄우고,
+`capture_report.json` 에 `signal` 지표와 `warnings` 를 남긴다.
 
 ---
 

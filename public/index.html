@@ -451,6 +451,12 @@ function connectWS() {
           showError(data.message);
         }
         break;
+      case "level":
+        // 입력 신호가 없으면 눈에 띄게 알린다
+        if (data.written_samples >= 48000 && data.signal_nonzero_samples === 0) {
+          showError("마이크 입력 신호가 감지되지 않습니다. 마이크 권한과 입력 장치를 확인하세요.");
+        }
+        break;
       case "stt-ready":
         // 준비가 끝났으므로 "느림" 경고를 해제한다
         hideWarning();

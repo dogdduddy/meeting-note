@@ -304,7 +304,23 @@ function startAttempt(part, opts = {}) {
       },
       onWindow: (w) => recordObservation(part, w),
       onStats: (st) => {
-        console.log(`[System] part ${part.index} stats: captured=${st.captured_samples} written=${st.written_samples} ok=${st.ok}`);
+        console.log(`[System] part ${part.index} stats: captured=${st.captured_samples} written=${st.written_samples} ok=${st.ok} peak=${st.signal_peak_abs}`);
+      },
+      onLevel: (lv) => {
+        part.lastLevel = lv;
+        broadcast("level", { part: part.index, ...lv });
+        // 3초가 넘도록 신호가 전혀 없으면 즉시 알린다.
+        // 회의가 끝난 뒤에 알게 되면 늦다.
+        if (lv.written_samples >= 16000 * 3 && lv.signal_nonzero_samples === 0) {
+          if (!part.noSignalWarned) {
+            part.noSignalWarned = true;
+            console.error(`[System] part ${part.index} 마이크 입력 신호 없음`);
+            broadcast("recording-error", {
+              message: "마이크 입력 신호가 감지되지 않습니다. 마이크 권한과 입력 장치를 확인하세요.",
+              severity: "error",
+            });
+          }
+        }
       },
       onParseError: (e) => console.error(`[System] stdout 파싱 실패 (${e.reason}): ${e.line}`),
     });
@@ -561,6 +577,12 @@ async function finishPart(part) {
     parseErrors: stopResult.parseErrors,
     pcmPath: part.pcmPath,
   });
+
+  part.warnings = verdict.warnings || [];
+  for (const w of part.warnings) {
+    console.log(`[System] part ${part.index} 경고: ${w}`);
+    broadcast("recording-error", { message: `part ${part.index}: ${w}`, severity: "warn" });
+  }
 
   if (!verdict.accepted) {
     part.status = "rejected";
@@ -951,6 +973,13 @@ app.post("/api/stop", async (req, res) => {
           parseErrors: p.stopResult.parseErrors,
         } : null,
         observationError: p.observationError || null,
+        warnings: p.warnings || [],
+        signal: p.stats ? {
+          nonzero_samples: p.stats.signal_nonzero_samples,
+          nonfinite_samples: p.stats.signal_nonfinite_samples,
+          peak_abs: p.stats.signal_peak_abs,
+          rms: p.stats.signal_rms,
+        } : null,
         attempts: (p.attempts || []).map((a) => ({
           attemptId: a.attemptId, cpu: a.forceCpu, ready: a.ready,
           spawnError: a.spawnError ? a.spawnError.message : null,
