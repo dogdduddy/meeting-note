@@ -607,11 +607,17 @@ SDL 콜백 ──┬──► 링 버퍼 ──► 추론 (best-effort, 밀리�
 `WHISPER_PCM_QUEUE_SEC`(큐 축소) · `WHISPER_PCM_FAIL_AFTER`(short write 주입)
 
 ```bash
+cd ~/whisper.cpp
 cmake -B build-test -DCMAKE_BUILD_TYPE=Release -DWHISPER_SDL2=ON \
   -DCMAKE_PREFIX_PATH=/opt/homebrew -DBUILD_SHARED_LIBS=OFF \
   -DCMAKE_CXX_FLAGS="-DMEETING_APP_TEST_HOOKS"
 cmake --build build-test -j8 --target whisper-stream
 ```
+
+**Phase 3 통합 상태 (2026-08-30):** server.js 배선 완료, `npm test` 23개 통과.
+`beginPart()` 가 readiness 를 기다린 뒤에만 녹음 시작을 표시하고, `finishPart()` 가
+`stats/exit/파일크기` 를 검사해 통과한 part 만 WAV 로 변환한다. SoX 제거됨.
+**남은 것: 마이크 pause/resume 실측과 30분 end-to-end 오차 ≤ 1%.**
 
 제품 바이너리에 훅이 없는지 확인: `strings build/bin/whisper-stream | grep -c WHISPER_PCM_` → **0**
 

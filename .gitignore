@@ -11,3 +11,6 @@ node_modules/
 
 # 백업
 *.bak
+
+# 캡처 작업 디렉토리
+/work

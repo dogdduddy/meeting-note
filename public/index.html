@@ -441,6 +441,15 @@ function connectWS() {
           showError(data.message);
         }
         break;
+      case "status":
+        if (typeof data.preparing === "boolean") {
+          if (data.preparing) {
+            showWarning(`녹음 준비 중… (part ${data.part}) — 준비가 끝나야 녹음이 시작됩니다`);
+          } else {
+            hideWarning();
+          }
+        }
+        break;
       case "stt-ready":
         // 준비가 끝났으므로 "느림" 경고를 해제한다
         hideWarning();

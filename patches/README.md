@@ -58,9 +58,14 @@ SIGKILL 로 끝난 산출물은 정상 회의 원본으로 채택하지 않는�
 `server.js` 도 child env 에서 두 변수를 지운다 — 이중 방어.
 
 ```bash
-cmake -B build-test ... -DCMAKE_CXX_FLAGS="-DMEETING_APP_TEST_HOOKS"
+cd ~/whisper.cpp
+cmake -B build-test -DCMAKE_BUILD_TYPE=Release -DWHISPER_SDL2=ON \
+  -DCMAKE_PREFIX_PATH=/opt/homebrew -DBUILD_SHARED_LIBS=OFF \
+  -DCMAKE_CXX_FLAGS="-DMEETING_APP_TEST_HOOKS"
 cmake --build build-test -j8 --target whisper-stream
-strings build/bin/whisper-stream | grep -c WHISPER_PCM_   # 제품 빌드는 0
+
+# 제품 빌드에는 훅이 없어야 한다 → 0
+strings build/bin/whisper-stream | grep -c WHISPER_PCM_
 ```
 
 | 환경변수 | 용도 |
