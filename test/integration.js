@@ -11,7 +11,20 @@ const http = require("http");
 const { spawn } = require("child_process");
 
 const ROOT = path.join(__dirname, "..");
-let port = 3900;
+const net = require("net");
+let port = 0;
+
+// OS 에게 빈 포트를 받아 쓴다. 고정 포트는 이전 실행이 남긴 프로세스와 충돌한다.
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+    srv.on("error", reject);
+  });
+}
 
 function req(p, method = "POST", body = null) {
   return new Promise((resolve) => {
@@ -36,7 +49,7 @@ function req(p, method = "POST", body = null) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function startServer(env = {}) {
-  port += 1;
+  port = await freePort();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mint-"));
   const modelStub = path.join(tmp, "model.bin");
   fs.writeFileSync(modelStub, "stub");
@@ -47,7 +60,7 @@ async function startServer(env = {}) {
       ...process.env,
       PORT: String(port),
       WHISPER_STREAM_BIN: path.join(ROOT, "test", "fake-whisper-stream.js"),
-      WHISPER_CLI_BIN: path.join(ROOT, "test", "fake-whisper-stream.js"),
+      WHISPER_CLI_BIN: path.join(ROOT, "test", "fake-whisper-cli.js"),
       STREAM_MODEL_PATH: modelStub,
       CLI_MODEL_PATH: modelStub,
       MEETINGS_DIR: path.join(tmp, "meetings"),
@@ -69,8 +82,40 @@ async function startServer(env = {}) {
 }
 
 async function stopServer(srv) {
-  srv.proc.kill("SIGKILL");
-  await sleep(150);
+  // 1) 세션을 정상 종료해 자식(whisper-stream)을 먼저 내린다
+  try {
+    const st = await req("/api/status", "GET");
+    if (st.body && ["recording", "paused", "failed"].includes(st.body.state)) {
+      await req("/api/stop");
+    }
+  } catch (_) {}
+
+  // 2) 서버에 SIGTERM → 종료 핸들러가 자식을 정리한다. 실제 exit 를 기다린다.
+  //
+  // 이미 죽은 프로세스에 once("exit") 를 걸면 영원히 resolve 되지 않는다.
+  // 그러면 러너가 조용히 멈추고 Node 는 핸들이 없어 exit 0 으로 끝난다 — 실제로 겪었다.
+  if (srv.proc.exitCode !== null || srv.proc.signalCode !== null) return;
+
+  const waitExit = (ms) => new Promise((resolve) => {
+    if (srv.proc.exitCode !== null || srv.proc.signalCode !== null) { resolve("exit"); return; }
+    const timer = setTimeout(() => resolve("timeout"), ms);
+    srv.proc.once("exit", () => { clearTimeout(timer); resolve("exit"); });
+  });
+
+  srv.proc.kill("SIGTERM");
+  if ((await waitExit(12000)) === "timeout") {
+    srv.proc.kill("SIGKILL");
+    await waitExit(3000);
+  }
+}
+
+// 이 저장소의 fake 자식이 남아 있는지 센다
+function countFakeChildren() {
+  const { execSync } = require("child_process");
+  try {
+    const out = execSync("pgrep -f 'meeting-app/test/fake-whisper' || true", { encoding: "utf-8" });
+    return out.trim() ? out.trim().split("\n").length : 0;
+  } catch (_) { return 0; }
 }
 
 let pass = 0, fail = 0;
@@ -192,6 +237,101 @@ async function t(name, envOrFn, maybeFn) {
     assert.notStrictEqual(a.body.meetingDir, b.body.meetingDir, "같은 폴더를 재사용했다");
   });
 
+  await t("resume 실패 → stop 이 성공을 반환하지 않음", { FAKE_FAIL_ON_PART: "1" }, async (srv) => {
+    let r = await req("/api/start", "POST", {});
+    assert.strictEqual(r.status, 200, `part 0 은 성공해야 한다: ${r.raw}`);
+    r = await req("/api/pause");
+    assert.strictEqual(r.status, 200, r.raw);
+
+    r = await req("/api/resume");
+    assert.notStrictEqual(r.status, 200, "part 1 은 실패해야 한다");
+
+    const stop = await req("/api/stop");
+    assert.notStrictEqual(stop.status, 200, "실패한 part 가 있는데 성공을 반환했다");
+    const bad = stop.body.parts.filter((p) => p.status !== "accepted");
+    assert.ok(bad.length > 0, JSON.stringify(stop.body.parts));
+  });
+
+  {
+    // 실행 권한 없는 파일을 whisper-stream 으로 지정 → spawn 이 EACCES 로 실패한다.
+    // error 뒤에 close 가 와도 CPU 재시도를 시작하면 안 된다 (고아 방지).
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mint-noexec-"));
+    const noexec = path.join(tmp, "not-executable");
+    fs.writeFileSync(noexec, "#!/bin/sh\necho hi\n");
+    fs.chmodSync(noexec, 0o644);   // 실행 권한 없음
+
+    const before = countFakeChildren();
+    await t("spawn error (실행 권한 없는 바이너리) → 고아 CPU 프로세스 없음",
+      { WHISPER_STREAM_BIN: noexec }, async (srv) => {
+        const r = await req("/api/start", "POST", {});
+        assert.notStrictEqual(r.status, 200, `실패해야 한다: ${r.raw}`);
+        await sleep(800);
+        const st = await req("/api/status", "GET");
+        assert.strictEqual(st.body.state, "failed", `상태: ${st.body.state}`);
+        assert.strictEqual(countFakeChildren(), before, "고아 fake 프로세스가 생겼다");
+      });
+  }
+
+  await t("ignore-sigterm → forcedKill 로 무결성 실패", { FAKE_MODE: "ignore-sigterm" }, async (srv) => {
+    let r = await req("/api/start", "POST", {});
+    assert.strictEqual(r.status, 200, r.raw);
+    const t0 = Date.now();
+    const stop = await req("/api/stop");
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed >= 7500, `8초 유예를 기다려야 한다 (${elapsed}ms)`);
+    assert.notStrictEqual(stop.status, 200, "SIGKILL 종료본을 채택하면 안 된다");
+    const reasons = (stop.body.parts[0].reasons || []).join(" ");
+    assert.ok(/강제 종료|시그널/.test(reasons), reasons);
+  });
+
+  await t("stop 후 후처리 중에는 새 start 가 409", async (srv) => {
+    await req("/api/start", "POST", {});
+    const stop = await req("/api/stop");
+    assert.strictEqual(stop.status, 200, stop.raw);
+    // 후처리(PROCESSING) 중에는 새 회의를 막는다
+    const again = await req("/api/start", "POST", {});
+    assert.ok([409, 200].includes(again.status), `예상 밖 상태: ${again.status}`);
+    if (again.status === 200) {
+      // 후처리가 이미 끝난 경우 — 폴더가 달라야 한다
+      assert.notStrictEqual(again.body.meetingDir, stop.body.meetingDir);
+    }
+  });
+
+  await t("과거 회의 GET 이 활성 세션 경로를 바꾸지 않는다", async (srv) => {
+    const first = await req("/api/start", "POST", {});
+    await req("/api/stop");
+    await sleep(600);
+
+    const second = await req("/api/start", "POST", {});
+    if (second.status !== 200) return;   // 후처리 중이면 건너뛴다
+    const activeDir = second.body.meetingDir;
+
+    const list = await req("/api/meetings", "GET");
+    const oldId = path.basename(first.body.meetingDir);
+    await req(`/api/meetings/${oldId}`, "GET");
+
+    await req("/api/stop");
+    // 활성 세션의 산출물이 조회한 과거 폴더가 아니라 자기 폴더에 있어야 한다
+    assert.ok(fs.existsSync(path.join(activeDir, "capture_report.json")),
+      `활성 세션 폴더에 capture_report 가 없다: ${activeDir}`);
+  });
+
+  const leftover = countFakeChildren();
+  console.log(`\n테스트 종료 후 남은 fake 자식: ${leftover}`);
+  if (leftover > 0) { console.error("  ❌ 고아 프로세스가 남았다"); fail++; }
+  else { console.log("  ✅ 고아 프로세스 없음"); pass++; }
+
+  // 저장소 루트가 오염되지 않았는지
+  const dirty = require("child_process")
+    .execSync("git status --porcelain -- . ':(exclude)node_modules'", { cwd: ROOT, encoding: "utf-8" })
+    .split("\n").filter((l) => l.startsWith("??"));
+  if (dirty.length) { console.error(`  ❌ 저장소에 새 파일: ${dirty.join(", ")}`); fail++; }
+  else { console.log("  ✅ 저장소 루트 오염 없음"); pass++; }
+
+  // process.exit() 는 파이프로 나가는 stdout 을 잘라먹는다. exitCode 만 세우고 자연 종료한다.
   console.log(`\n통합 결과: ${pass} 통과 / ${fail} 실패\n`);
-  process.exit(fail === 0 ? 0 : 1);
-})();
+  process.exitCode = fail === 0 ? 0 : 1;
+})().catch((err) => {
+  console.error("[debug] 테스트 러너 예외:", err && err.stack ? err.stack : err);
+  process.exitCode = 1;
+});

@@ -199,7 +199,29 @@ console.log("\n[4] f32 → WAV 변환");
     assert.strictEqual(wavFrameCount(wav), n);
   });
 
-  console.log("\n[5] API — 바이너리/모델 부재 시 녹음 성공을 반환하지 않음");
+  console.log("\n[5] UI — JS가 참조하는 버튼 ID가 실제 DOM에 있는가");
+
+  await ta("getElementById 로 참조하는 컨트롤 ID가 HTML 에 존재한다", async () => {
+    const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf-8");
+    const declared = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
+    // 컨트롤 관련 ID 만 검사한다 (btn*, warnBanner, errorBanner)
+    const referenced = new Set(
+      [...html.matchAll(/getElementById\("(btn[^"]+|warnBanner|errorBanner)"\)/g)].map((m) => m[1]),
+    );
+    for (const m of html.matchAll(/CONTROL_IDS\s*=\s*\[([^\]]+)\]/g)) {
+      for (const id of m[1].match(/"([^"]+)"/g) || []) referenced.add(id.replace(/"/g, ""));
+    }
+    const missing = [...referenced].filter((id) => !declared.has(id));
+    assert.strictEqual(missing.length, 0, `HTML 에 없는 ID 참조: ${missing.join(", ")}`);
+  });
+
+  await ta("case \"status\" 가 하나뿐이다 (두 번째는 도달 불가)", async () => {
+    const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf-8");
+    const count = (html.match(/^\s*case "status":/gm) || []).length;
+    assert.strictEqual(count, 1, `case "status" 가 ${count}개`);
+  });
+
+  console.log("\n[6] API — 바이너리/모델 부재 시 녹음 성공을 반환하지 않음");
 
   await ta("STREAM_MODEL 이 없으면 /api/start 가 실패한다", async () => {
     const port = 3789;
@@ -218,5 +240,5 @@ console.log("\n[4] f32 → WAV 변환");
 
   console.log(`\n결과: ${pass} 통과 / ${fail} 실패\n`);
   fs.rmSync(tmp, { recursive: true, force: true });
-  process.exit(fail === 0 ? 0 : 1);
+  process.exitCode = fail === 0 ? 0 : 1;
 })();

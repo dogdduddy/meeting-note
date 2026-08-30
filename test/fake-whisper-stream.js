@@ -7,7 +7,15 @@
 const fs = require("fs");
 
 const args = process.argv.slice(2);
-const pcmOut = args[args.indexOf("--pcm-out") + 1];
+// indexOf 가 -1 이면 +1 은 args[0] 이다. 그대로 두면 whisper-cli 인자의 첫 값("-m")을
+// 파일 경로로 오인해 저장소 루트에 "-m" 파일을 만든다. 실제로 만들었다.
+const pcmIndex = args.indexOf("--pcm-out");
+const pcmOut = pcmIndex >= 0 ? args[pcmIndex + 1] : null;
+
+if (pcmIndex < 0) {
+  process.stderr.write("fake-whisper-stream: --pcm-out 없이 호출됐습니다 (whisper-cli 용도라면 fake-whisper-cli.js 를 쓰세요)\n");
+  process.exit(2);
+}
 const mode = process.env.FAKE_MODE || "normal";
 const samples = Number(process.env.FAKE_SAMPLES || 16000);
 
@@ -17,6 +25,13 @@ function writePcm(n) {
   if (!pcmOut) return 0;
   fs.writeFileSync(pcmOut, Buffer.alloc(n * 4));
   return n;
+}
+
+// 특정 part 에서만 실패시킨다 (resume 실패 재현)
+const failOnPart = process.env.FAKE_FAIL_ON_PART;
+if (failOnPart && pcmOut && pcmOut.includes(`part_${String(failOnPart).padStart(3, "0")}`)) {
+  process.stderr.write("error: simulated failure for this part\n");
+  process.exit(1);
 }
 
 if (mode === "die-before-ready") {

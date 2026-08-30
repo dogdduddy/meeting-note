@@ -421,6 +421,16 @@ function connectWS() {
         showSummary(data.content);
         break;
       case "status":
+        // 상태 기계 (서버가 기준값). 아래 summarizing 처리와 **한 case 안에서** 다룬다.
+        // 예전에는 case "status" 가 두 개였고 두 번째가 도달하지 못했다.
+        if (typeof data.state === "string") {
+          currentServerState = data.state;
+          syncButtons();
+        }
+        if (typeof data.preparing === "boolean") {
+          if (data.preparing) showWarning("녹음 준비 중… 준비가 끝나야 녹음이 시작됩니다");
+          else hideWarning();
+        }
         if (data.summarizing !== undefined) {
           document.getElementById("summaryStatus").textContent = data.summarizing ? "생성 중..." : "완료";
           if (data.summarizing) {
@@ -440,17 +450,6 @@ function connectWS() {
         } else {
           showError(data.message);
         }
-        break;
-      case "status":
-        if (typeof data.state === "string") currentServerState = data.state;
-        if (typeof data.preparing === "boolean") {
-          if (data.preparing) {
-            showWarning("녹음 준비 중… 준비가 끝나야 녹음이 시작됩니다");
-          } else {
-            hideWarning();
-          }
-        }
-        syncButtons();
         break;
       case "stt-ready":
         // 준비가 끝났으므로 "느림" 경고를 해제한다
@@ -711,6 +710,7 @@ function setUIState(state) {
 }
 
 async function startRecording() {
+  lockControls();   // fetch 전에 즉시 잠근다
   hideError();
   try {
     const res = await fetch("/api/start", {
@@ -759,6 +759,7 @@ async function startRecording() {
 
 async function pauseRecording() {
   hideError();
+  lockControls();   // fetch 를 보내기 전에 즉시 잠근다 (더블클릭 방지)
   try {
     if (!isPaused) {
       const res = await fetch("/api/pause", { method: "POST" });
@@ -777,14 +778,13 @@ async function pauseRecording() {
       timerInterval = setInterval(updateTimer, 1000);
       setUIState("recording");
     }
-  } catch (err) { showError(err.message); }
+  } catch (err) { showError(err.message); await refreshState(); }
 }
 
 async function stopRecording() {
+  lockControls();
   try {
     clearInterval(timerInterval);
-    document.getElementById("btnStop").disabled = true;
-    document.getElementById("btnPause").disabled = true;
     document.getElementById("recordingStatusBar").style.display = "none";
 
     const res = await fetch("/api/stop", { method: "POST" });
@@ -792,7 +792,7 @@ async function stopRecording() {
     if (!res.ok) throw new Error(data.error);
     isPaused = false;
     // 이후 처리는 WebSocket 메시지로 진행
-  } catch (err) { showError(err.message); }
+  } catch (err) { showError(err.message); await refreshState(); }
 }
 
 async function summarize() {
@@ -940,20 +940,43 @@ function showError(msg) { const b = document.getElementById("errorBanner"); b.te
 function hideError() { document.getElementById("errorBanner").classList.remove("visible"); }
 // 서버 상태에 맞춰 버튼을 잠근다. fetch 를 보내기 전에 즉시 disable 해서
 // 더블클릭으로 두 세션이 만들어지는 것을 막는다 (서버도 409 로 막지만 이중 방어).
+// 실제 버튼은 btnRecord / btnPause / btnStop 세 개다.
+// 재개는 별도 버튼이 아니라 btnPause 가 "재개"로 바뀐다.
+const CONTROL_IDS = ["btnRecord", "btnPause", "btnStop"];
 let currentServerState = "idle";
+
 function lockControls() {
-  ["btnStart", "btnPause", "btnResume", "btnStop"].forEach((id) => {
+  CONTROL_IDS.forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.disabled = true;
   });
 }
+
 function syncButtons() {
   const st = currentServerState;
   const set = (id, enabled) => { const el = document.getElementById(id); if (el) el.disabled = !enabled; };
-  set("btnStart", st === "idle" || st === "failed");
-  set("btnPause", st === "recording");
-  set("btnResume", st === "paused");
+
+  // 전이 중(preparing/pausing/stopping/processing)에는 전부 잠근다
+  if (["preparing", "pausing", "stopping", "processing"].includes(st)) {
+    lockControls();
+    return;
+  }
+  set("btnRecord", st === "idle");
+  set("btnPause", st === "recording" || st === "paused");
   set("btnStop", st === "recording" || st === "paused" || st === "failed");
+
+  const pause = document.getElementById("btnPause");
+  if (pause) pause.textContent = st === "paused" ? "▶ 재개" : "⏸ 일시정지";
+}
+
+// 실패 시 서버 상태를 다시 읽어 버튼을 복구한다
+async function refreshState() {
+  try {
+    const res = await fetch("/api/status");
+    const data = await res.json();
+    if (data && typeof data.state === "string") currentServerState = data.state;
+  } catch (_) {}
+  syncButtons();
 }
 
 function showWarning(msg) { const b = document.getElementById("warnBanner"); b.textContent = msg; b.classList.add("visible"); }

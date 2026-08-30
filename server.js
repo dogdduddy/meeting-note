@@ -106,6 +106,7 @@ function isHallucination(text) {
 
 // ─── 상태 ───────────────────────────────────────────
 let whisperStreamProc = null;
+let whisperCliProc = null;
 let isRecording = false;
 let isPaused = false;
 let currentMeetingDir = null;
@@ -141,6 +142,29 @@ const wss = new WebSocketServer({ server });
 
 fs.mkdirSync(WORK_ROOT, { recursive: true });
 
+// 서버가 죽을 때 자식을 남기지 않는다. Node 부모를 죽인다고 자식이 함께 죽지는 않는다.
+let shuttingDown = false;
+async function shutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[System] ${sig} — 자식 프로세스 정리`);
+  try {
+    if (currentPart && currentPart.activeAttempt) {
+      await stopAttempt(currentPart.activeAttempt);
+    } else if (whisperStreamProc) {
+      whisperStreamProc.kill("SIGTERM");
+    }
+  } catch (err) {
+    console.error(`[System] 정리 중 오류: ${err.message}`);
+  }
+  if (whisperCliProc) {
+    try { whisperCliProc.kill("SIGTERM"); } catch (_) {}
+  }
+  process.exit(0);
+}
+process.on("SIGTERM", () => { shutdown("SIGTERM"); });
+process.on("SIGINT", () => { shutdown("SIGINT"); });
+
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 
@@ -163,21 +187,29 @@ function broadcast(type, data) {
 // 두 개 만들어진다. 상태 전이는 **비동기 작업을 시작하기 전에** 한다.
 const S = {
   IDLE: "idle", PREPARING: "preparing", RECORDING: "recording",
-  PAUSING: "pausing", PAUSED: "paused", STOPPING: "stopping", FAILED: "failed",
+  PAUSING: "pausing", PAUSED: "paused", STOPPING: "stopping",
+  PROCESSING: "processing", FAILED: "failed",
 };
 let sessionState = S.IDLE;
 
+// 상태 snapshot 은 한 곳에서만 만든다. /api/status 와 broadcast 가 같은 값을 쓴다.
+// state 가 기준값이고 레거시 boolean 은 여기서만 파생한다.
+function stateSnapshot() {
+  return {
+    state: sessionState,
+    preparing: sessionState === S.PREPARING,
+    // 사용자 관점의 "녹음 중" — 준비 중이나 종료 중은 아니다
+    isRecording: sessionState === S.RECORDING || sessionState === S.PAUSED,
+    isPaused: sessionState === S.PAUSED,
+  };
+}
+
 function setState(next, extra = {}) {
   sessionState = next;
-  isRecording = next === S.RECORDING || next === S.PAUSING || next === S.PAUSED || next === S.PREPARING;
-  isPaused = next === S.PAUSED;
-  broadcast("status", {
-    state: next,
-    preparing: next === S.PREPARING,
-    isRecording: next === S.RECORDING || next === S.PAUSED,
-    isPaused: next === S.PAUSED,
-    ...extra,
-  });
+  const snap = stateSnapshot();
+  isRecording = snap.isRecording;
+  isPaused = snap.isPaused;
+  broadcast("status", { ...snap, ...extra });
 }
 
 function reject409(res, allowed) {
@@ -441,7 +473,10 @@ function recordObservation(part, w) {
   try {
     fs.appendFileSync(part.observationPath, JSON.stringify(obs) + "\n", "utf-8");
   } catch (err) {
+    // 조용히 넘기면 "window 가 없었다" 와 구분되지 않는다.
+    // 오디오 무결성과 observation 무결성은 별개로 표시한다.
     console.error(`[System] observation 기록 실패: ${err.message}`);
+    part.observationError = part.observationError || err.message;
   }
 
   // 표시용 (필터는 표시 계층에서만 — §2-3)
@@ -476,6 +511,13 @@ async function beginPart() {
     sampleOffset: nextSampleOffset(),
     reasons: [],
   };
+  // 빈 파일을 먼저 만들어 "window 가 없음" 과 "파일 생성 실패" 를 구분한다
+  try {
+    fs.writeFileSync(part.observationPath, "", "utf-8");
+  } catch (err) {
+    part.observationError = err.message;
+  }
+
   parts.push(part);
   currentPart = part;
 
@@ -545,8 +587,12 @@ async function finishPart(part) {
 }
 
 // ─── whisper-cli 정밀 변환 ──────────────────────────
+// 전역 transcriptLines 를 만지지 않고 **결과 배열을 반환**한다.
+// stop 응답 이후에도 후처리가 계속되므로, 그 사이 새 회의가 시작되면
+// 이전 회의의 정밀 결과가 새 회의로 섞일 수 있다.
 function runWhisperCli(wavPath, prompt) {
   return new Promise((resolve, reject) => {
+    const lines = [];
     const args = [
       "-m", CLI_MODEL,
       "-f", wavPath,
@@ -560,6 +606,7 @@ function runWhisperCli(wavPath, prompt) {
     console.log(`[System] Whisper-cli 실행: ${args.join(" ")}`);
 
     const whisper = spawn(WHISPER_CLI, args, { cwd: __dirname });
+    whisperCliProc = whisper;
     let stdout = "";
     let stderr = "";
 
@@ -576,7 +623,7 @@ function runWhisperCli(wavPath, prompt) {
           .replace(/^[\s\-–—]+/, "")
           .trim();
         if (cleaned.length >= 3 && !isHallucination(cleaned)) {
-          transcriptLines.push({ time: kstISO(), text: cleaned });
+          lines.push({ time: kstISO(), text: cleaned });
         }
       }
     });
@@ -591,11 +638,15 @@ function runWhisperCli(wavPath, prompt) {
 
     whisper.on("close", (code) => {
       console.log(`[System] Whisper-cli 종료 (exit code: ${code})`);
-      if (code === 0) resolve(stdout);
+      if (whisperCliProc === whisper) whisperCliProc = null;
+      if (code === 0) resolve({ stdout, lines });
       else reject(new Error(`whisper-cli 실패 (code: ${code}): ${stderr}`));
     });
 
-    whisper.on("error", (err) => reject(err));
+    whisper.on("error", (err) => {
+      if (whisperCliProc === whisper) whisperCliProc = null;
+      reject(err);
+    });
   });
 }
 
@@ -745,8 +796,10 @@ app.get("/api/status", (req, res) => {
 // ─── API: 녹음 시작 ─────────────────────────────────
 app.post("/api/start", async (req, res) => {
   // 상태 전이를 **비동기 작업 시작 전에** 한다. 그래야 두 번째 요청이 409 로 막힌다.
-  if (sessionState !== S.IDLE && sessionState !== S.FAILED) {
-    return reject409(res, [S.IDLE, S.FAILED]);
+  // FAILED 에서는 새 세션을 허용하지 않는다. /api/stop 으로 실패 보고서와
+  // observation 을 보존한 뒤에만 다음 회의를 시작할 수 있다.
+  if (sessionState !== S.IDLE) {
+    return reject409(res, [S.IDLE]);
   }
 
   if (!fs.existsSync(WHISPER_CLI)) {
@@ -869,6 +922,7 @@ app.post("/api/stop", async (req, res) => {
       }
     } catch (err) {
       console.error(`[System] observation 보존 실패 (part ${p.index}): ${err.message}`);
+      p.observationError = p.observationError || err.message;
     }
   }
 
@@ -882,8 +936,18 @@ app.post("/api/stop", async (req, res) => {
         stopResult: p.stopResult ? {
           exitCode: p.stopResult.exitCode, signal: p.stopResult.signal,
           forcedKill: p.stopResult.forcedKill, statsCount: p.stopResult.statsCount,
-          parseErrors: p.stopResult.statsParseError,
+          parseErrors: p.stopResult.parseErrors,
         } : null,
+        observationError: p.observationError || null,
+        attempts: (p.attempts || []).map((a) => ({
+          attemptId: a.attemptId, cpu: a.forceCpu, ready: a.ready,
+          spawnError: a.spawnError ? a.spawnError.message : null,
+          result: a.result ? {
+            exitCode: a.result.exitCode, signal: a.result.signal,
+            forcedKill: a.result.forcedKill, statsCount: a.result.statsCount,
+            parseErrors: a.result.parseErrors,
+          } : null,
+        })),
         reasons: p.reasons || [],
         pcmPath: p.pcmPath, wavPath: p.wavPath,
       })),
@@ -901,7 +965,9 @@ app.post("/api/stop", async (req, res) => {
   if (notAccepted.length > 0 || wasFailed) {
     const msg = `녹음 무결성 실패 — part ${notAccepted.map((p) => `${p.index}(${p.status})`).join(", ") || "없음"}`;
     console.error(`[System] ${msg}`);
-    setState(S.FAILED);
+    // 실패 보고서와 observation 은 위에서 이미 저장했다.
+    // 보존이 끝났으므로 다음 회의를 시작할 수 있도록 IDLE 로 내린다 (응답은 500).
+    setState(S.IDLE);
     broadcast("recording-error", { message: `${msg}. 원본 PCM은 ${sessionWorkDir} 에 남아 있습니다.`, severity: "error" });
     return res.status(500).json({
       error: msg,
@@ -943,8 +1009,18 @@ app.post("/api/stop", async (req, res) => {
     const durationSec = Math.floor(stat.size / (16000 * 2));
     console.log(`[System] 녹음 완료: ${(stat.size / 1024 / 1024).toFixed(1)}MB, ~${durationSec}초`);
 
-    setState(S.IDLE);
-    res.json({ ok: true, duration: durationSec, fileSize: stat.size, parts: parts.length });
+    // 후처리(정밀 STT)가 끝날 때까지 새 회의를 막는다.
+    // stop 응답 직후 새 start 가 들어와 전역을 갈아엎으면
+    // 이전 회의의 정밀 결과가 새 회의 폴더에 기록될 수 있다.
+    setState(S.PROCESSING);
+    res.json({ ok: true, duration: durationSec, fileSize: stat.size, parts: parts.length, state: sessionState });
+
+    // 이 회의의 값을 **여기서 캡처**한다. 아래 후처리는 전역이 아니라 이 지역 변수만 쓴다.
+    const sess = {
+      meetingDir: currentMeetingDir,
+      prompt: currentPrompt,
+      workDir: sessionWorkDir,
+    };
 
     // ─── 백그라운드 파이프라인 ───
     // STEP 1: 정밀 STT
@@ -955,11 +1031,12 @@ app.post("/api/stop", async (req, res) => {
       message: `정밀 STT 변환 중... (~${Math.ceil(durationSec / 60)}분 분량)`,
     });
 
-    transcriptLines = [];
-    await runWhisperCli(fullWavPath, currentPrompt);
+    const cliResult = await runWhisperCli(fullWavPath, sess.prompt);
+    const sessionTranscript = cliResult.lines;
+    transcriptLines = sessionTranscript;   // 기존 UI 호환
 
-    const preciseText = transcriptLines.map((l) => l.text).join("\n");
-    fs.writeFileSync(path.join(currentMeetingDir, "precise.txt"), preciseText, "utf-8");
+    const preciseText = sessionTranscript.map((l) => l.text).join("\n");
+    fs.writeFileSync(path.join(sess.meetingDir, "precise.txt"), preciseText, "utf-8");
 
     broadcast("transcribing", {
       status: "precise-done",
@@ -970,7 +1047,7 @@ app.post("/api/stop", async (req, res) => {
     // ② 정밀 텍스트를 프론트에 전송 (비교용)
     broadcast("precise-transcript", {
       text: preciseText,
-      lineCount: transcriptLines.length,
+      lineCount: sessionTranscript.length,
     });
 
     // STEP 2: 병합
@@ -989,7 +1066,7 @@ app.post("/api/stop", async (req, res) => {
 
     const mergedText = preciseText;
 
-    fs.writeFileSync(path.join(currentMeetingDir, "merged.txt"), mergedText, "utf-8");
+    fs.writeFileSync(path.join(sess.meetingDir, "merged.txt"), mergedText, "utf-8");
 
     // ③ 최종 병합 텍스트를 프론트에 전송
     broadcast("merged-transcript", {
@@ -998,9 +1075,10 @@ app.post("/api/stop", async (req, res) => {
     });
 
     broadcast("transcribing", { status: "done" });
+    setState(S.IDLE);   // 후처리 완료 — 이제 새 회의를 시작할 수 있다
   } catch (err) {
     console.error(`[Error] ${err.message}`);
-    broadcast("status", { isRecording: false, isPaused: false });
+    setState(S.IDLE);
     broadcast("transcribing", { status: "error", message: err.message });
   }
 });
@@ -1117,7 +1195,9 @@ app.get("/api/meetings/:id", (req, res) => {
   }
 
   // 과거 회의 열람 시 현재 디렉토리 업데이트 (요약 버튼용)
-  currentMeetingDir = dir;
+  // 조회가 활성 녹음 세션의 경로를 바꾸면 안 된다.
+  // 녹음 중 과거 회의를 열면 realtime·capture report·full.wav 가
+  // 엉뚱한 폴더에 기록된다. 조회 대상과 활성 세션을 분리한다.
 
   res.json(result);
 });
