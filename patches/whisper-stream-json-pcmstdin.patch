@@ -491,7 +491,7 @@
      if (!m_dev_id_in) {
          fprintf(stderr, "%s: no audio device to pause!\n", __func__);
          return false;
-@@ -136,13 +146,189 @@
+@@ -136,13 +146,195 @@
  }
  
  // callback to be called by SDL
@@ -510,10 +510,11 @@
 +    // 60초 분량. 16kHz mono f32 = 64KB/s → 약 3.8MB
 +    // (init() 이 먼저 호출돼 m_sample_rate 가 채워져 있어야 한다)
 +    //
-+    // 테스트 훅: WHISPER_PCM_QUEUE_SEC 으로 큐를 줄여 overflow 를 강제할 수 있다.
-+    // 장애 주입을 파일시스템에 의존하지 않기 위한 것이다.
 +    const int sr = m_sample_rate > 0 ? m_sample_rate : 16000;
 +    int q_sec = 60;
++#ifdef MEETING_APP_TEST_HOOKS
++    // 장애 주입 훅. **제품 빌드에는 컴파일되지 않는다** —
++    // 사용자 셸에 환경변수가 남아 실제 녹음을 고의로 실패시키는 일을 막기 위해서다.
 +    if (const char * e = getenv("WHISPER_PCM_QUEUE_SEC")) {
 +        const int v = atoi(e);
 +        if (v > 0) {
@@ -521,6 +522,7 @@
 +            fprintf(stderr, "%s: TEST HOOK queue = %d sec\n", __func__, q_sec);
 +        }
 +    }
++#endif
 +    m_wq.assign((size_t) sr * q_sec, 0.0f);
 +    m_wq_head.store(0, std::memory_order_relaxed);
 +    m_wq_tail.store(0, std::memory_order_relaxed);
@@ -561,16 +563,20 @@
 +        // 복사가 끝난 뒤에 tail 을 공개한다 (콜백이 아직 안 읽은 영역을 덮지 않도록)
 +        m_wq_tail.store(tail + n, std::memory_order_release);
 +
-+        size_t w = fwrite(chunk.data(), sizeof(float), n, m_pcm_out);
++        size_t n_write = n;
 +
-+        // 테스트 훅: WHISPER_PCM_FAIL_AFTER 샘플을 넘겨 쓰면 short write 로 취급한다.
++#ifdef MEETING_APP_TEST_HOOKS
++        // 장애 주입 훅: FAIL_AFTER 샘플까지만 **실제로** 기록한다.
++        // 반환값만 줄이면 파일에는 전량이 남아 file_size == written×4 검증이 무의미해진다.
 +        static const char * fail_after_s = getenv("WHISPER_PCM_FAIL_AFTER");
 +        if (fail_after_s) {
 +            const uint64_t fail_after = strtoull(fail_after_s, nullptr, 10);
-+            if (m_written.load() + w > fail_after) {
-+                w = (m_written.load() < fail_after) ? (size_t)(fail_after - m_written.load()) : 0;
-+            }
++            const uint64_t done = m_written.load();
++            n_write = (done >= fail_after) ? 0 : (size_t) std::min<uint64_t>(n, fail_after - done);
 +        }
++#endif
++
++        const size_t w = n_write ? fwrite(chunk.data(), sizeof(float), n_write, m_pcm_out) : 0;
 +
 +        if (w != n || ferror(m_pcm_out)) {
 +            // short write / 디스크 부족 / 파일시스템 오류 — 조용히 넘어가면 안 된다
@@ -682,7 +688,7 @@
      if (n_samples > m_audio.size()) {
          n_samples = m_audio.size();
  
-@@ -164,10 +350,22 @@
+@@ -164,10 +356,22 @@
          }
          m_audio_pos = (m_audio_pos + n_samples) % m_audio.size();
          m_audio_len = std::min(m_audio_len + n_samples, m_audio.size());
@@ -706,7 +712,7 @@
      if (!m_dev_id_in) {
          fprintf(stderr, "%s: no audio device to get audio from!\n", __func__);
          return;
-@@ -207,6 +405,10 @@
+@@ -207,6 +411,10 @@
          } else {
              memcpy(result.data(), &m_audio[s0], n_samples * sizeof(float));
          }

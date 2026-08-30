@@ -593,24 +593,49 @@ SDL 콜백 ──┬──► 링 버퍼 ──► 추론 (best-effort, 밀리�
 `m_wq_mutex` 를 쥐고 있었고 콜백도 같은 mutex 를 기다렸다. 콜백은 notify 까지 잠금 안에서 했다.
 → **writer 지연이 콜백을 막을 수 있었다.** (외부 평가 지적 — 타당했다)
 
-**lock-free SPSC 로 교체:** 인덱스를 단조 증가시키고 `head`(콜백만 쓰기)/`tail`(writer만 쓰기)을
-atomic 으로 공개한다. 콜백은 `용량 확인 → memcpy 최대 2회 → head release store → 카운터` 만 한다.
-**mutex 도 condition variable 도 쓰지 않는다.** writer 는 2ms backoff 로 poll 한다.
+**PCM writer 큐 경로를 lock-free SPSC 로 교체:** 인덱스를 단조 증가시키고
+`head`(콜백만 쓰기)/`tail`(writer만 쓰기)을 atomic 으로 공개한다.
+콜백은 `용량 확인 → memcpy 최대 2회 → head release store → 카운터` 만 한다.
 
-**테스트 훅** (파일시스템 장애에 의존하지 않기 위해):
+> **표현 주의:** 바뀐 것은 **PCM writer 큐 경로에서 mutex 와 파일 I/O 를 제거한 것**이다.
+> **STT 오디오 링 버퍼의 mutex(`m_mutex`)는 그대로 유지된다** — upstream 구조이고,
+> 콜백과 `get()` 이 링 버퍼를 공유하기 때문이다.
+> 따라서 "콜백 전체가 wait-free" 라고 말할 수 없다. 아래 실측은
+> **PCM writer 가 콜백을 막지 않는다**는 증거이지 형식적 wait-free 의 증명이 아니다.
+
+**테스트 훅** — **제품 빌드에는 컴파일되지 않는다.** `MEETING_APP_TEST_HOOKS` 아래에만 있다:
 `WHISPER_PCM_QUEUE_SEC`(큐 축소) · `WHISPER_PCM_FAIL_AFTER`(short write 주입)
+
+```bash
+cmake -B build-test -DCMAKE_BUILD_TYPE=Release -DWHISPER_SDL2=ON \
+  -DCMAKE_PREFIX_PATH=/opt/homebrew -DBUILD_SHARED_LIBS=OFF \
+  -DCMAKE_CXX_FLAGS="-DMEETING_APP_TEST_HOOKS"
+cmake --build build-test -j8 --target whisper-stream
+```
+
+제품 바이너리에 훅이 없는지 확인: `strings build/bin/whisper-stream | grep -c WHISPER_PCM_` → **0**
 
 | 케이스 | captured | queued | written | overflow | write_error | exit | **cb_max** | cb_avg |
 |---|---|---|---|---|---|---|---|---|
 | A 정상 | 214,016 | = | = | false | false | 0 | **29.5µs** | 3.74µs |
 | B writer 영구 차단(FIFO) | 215,040 | = | 2,048 | false | true | **7** | **38.0µs** | 3.59µs |
 | C 큐 2초 → overflow | 221,184 | **32,768** | 0 | **true** | true | **7** | **329.5µs** | 3.76µs |
-| D short write 주입 | 221,184 | = | **80,000** | false | **true** | **7** | **100.3µs** | 3.96µs |
+| D short write 주입 | 103,424 | = | **80,000** | false | **true** | **7** | **32.3µs** | 4.54µs |
 
 > **검증 7 통과:** writer 가 **영구 차단된 상태(B)에서도 콜백 최대 38µs** 로, 정상(29.5µs)과 같은 자릿수다.
-> 콜백은 writer 를 기다리지 않는다.
-> **검증 8 통과:** 세 장애 모두 `ok=false` + `exit 7`. 그리고 **어디서 유실됐는지 구분된다** —
-> overflow 는 `captured > queued`, short write 는 `queued > written` 으로 나타난다.
+> PCM writer 는 콜백을 막지 않는다.
+>
+> **검증 8 통과:** 세 장애 모두 `ok=false` + `exit 7`. **어디서 유실됐는지 구분된다** —
+> overflow 는 `captured > queued`, short write 는 `queued > written`.
+>
+> **D 는 한 번 고쳤다.** 초판 훅은 `fwrite` 를 전량 호출한 뒤 반환값만 줄여서
+> **파일에는 전량이 기록됐다** — `file_size == written × 4` 를 검증하지 못하는 가짜 테스트였다.
+> (외부 평가 지적 — 타당했다) `fwrite` 에 넘기는 길이 자체를 자르도록 고친 뒤:
+> `queued 103,424 > written 80,000`, `write_error=true`, **`file_size 320,000 == 80,000 × 4`**, exit 7.
+
+**종료시간 충돌 해소 (실측):** whisper-stream 의 drain 유예는 5초, 서버의 SIGTERM 유예는 3초였다.
+→ 서버가 stats·exit 7 을 받기 전에 SIGKILL 했을 것이다. **서버 유예를 8초로 올렸다.**
+sink 를 영구 차단하고 SIGTERM 을 보낸 실측: **SIGTERM → 종료 5초, exit 7, `ok=false`** — 8초 안에 들어온다.
 
 **추가로 발견해 고친 것 — drain 무한 대기:**
 sink 가 영구 블로킹되면 `stop_pcm_out()` 의 `join()` 이 돌아오지 않아 **프로세스가 종료되지 못했다**

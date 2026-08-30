@@ -154,7 +154,13 @@ function startWhisperStream(opts = {}) {
 
   console.log(`[System] whisper-stream 시작 (model: ${STREAM_MODEL}${forceCpu ? ", CPU 폴백" : ""})`);
 
-  whisperStreamProc = spawn(WHISPER_STREAM, args, { cwd: __dirname });
+  // 테스트 훅 환경변수가 부모 셸에 남아 있으면 실제 녹음을 고의로 실패시킬 수 있다.
+  // 제품 바이너리는 훅을 컴파일하지 않지만(§2-12), 이중으로 막는다.
+  const childEnv = { ...process.env };
+  delete childEnv.WHISPER_PCM_QUEUE_SEC;
+  delete childEnv.WHISPER_PCM_FAIL_AFTER;
+
+  whisperStreamProc = spawn(WHISPER_STREAM, args, { cwd: __dirname, env: childEnv });
 
   // ── Phase 1-4: 장애 감지 3종 ──
   // 종료 코드만 믿으면 안 된다 — 인자 오류에도 code 0 이 온다 (§2-1).
@@ -285,17 +291,32 @@ function startWhisperStream(opts = {}) {
   });
 }
 
+// SIGTERM 후 정상 종료를 기다리는 시간.
+// whisper-stream 은 writer drain 에 최대 5초를 쓴다(§2-12). 3초 만에 SIGKILL 하면
+// stats·exit 7·write_error 를 받기 전에 죽어 녹음 무결성을 판정할 수 없다.
+const STREAM_GRACE_MS = 8000;
+
 function stopWhisperStream() {
   return new Promise((resolve) => {
-    if (!whisperStreamProc) { resolve(); return; }
-    whisperStreamProc.on("close", () => resolve());
-    whisperStreamProc.kill("SIGTERM");
-    setTimeout(() => {
-      if (whisperStreamProc) {
-        whisperStreamProc.kill("SIGKILL");
-        resolve();
+    if (!whisperStreamProc) { resolve({ exitCode: null, signal: null, forcedKill: false }); return; }
+
+    const proc = whisperStreamProc;
+    let forcedKill = false;
+
+    const timer = setTimeout(() => {
+      if (whisperStreamProc === proc) {
+        forcedKill = true;
+        console.error(`[System] whisper-stream 이 ${STREAM_GRACE_MS}ms 안에 종료되지 않음 — SIGKILL`);
+        proc.kill("SIGKILL");
       }
-    }, 3000);
+    }, STREAM_GRACE_MS);
+
+    proc.on("close", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ exitCode: code, signal, forcedKill });
+    });
+
+    proc.kill("SIGTERM");
   });
 }
 

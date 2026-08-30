@@ -37,9 +37,11 @@ writer thread 가 파일에 쓴다. 콜백에서 `fwrite` 를 하면 디스크·
 종료 시 `{"type":"stats", ...}` 로 출력하고, **셋이 같고 `file_size == written × 4`** 일 때만 정상 녹음이다.
 불일치·overflow·write error 면 **exit code 7** 로 끝난다.
 
-**큐는 lock-free SPSC 다.** 콜백은 `용량 확인 → memcpy 최대 2회 → head release store → 카운터` 만 한다.
-mutex 도 condition variable 도 쓰지 않는다 — writer 가 잠금을 쥔 채 밀리면 콜백이 기다리게 되기 때문이다.
+**PCM writer 큐는 lock-free SPSC 다.** 콜백은 `용량 확인 → memcpy 최대 2회 → head release store → 카운터` 만 한다.
 writer 는 2ms backoff 로 poll 한다.
+
+> 바뀐 것은 **PCM writer 큐 경로**다. STT 오디오 링 버퍼의 mutex 는 upstream 구조 그대로 유지된다.
+> "콜백 전체가 wait-free" 가 아니라 "PCM writer 가 콜백을 막지 않는다" 가 정확한 표현이다.
 
 **정상 종료:** SIGTERM/SIGINT 핸들러가 플래그만 세우고, 메인 루프를 빠져나온 뒤
 `SDL 정지 → 큐 drain → writer join → fflush/fclose → 통계 출력` 순서로 정리한다.
@@ -51,10 +53,20 @@ SIGKILL 로 끝난 산출물은 정상 회의 원본으로 채택하지 않는�
 
 파일시스템 장애에 의존하지 않도록 테스트 훅을 둔다.
 
+**훅은 `MEETING_APP_TEST_HOOKS` 아래에만 컴파일된다.** 제품 바이너리에는 들어가지 않는다
+(환경변수가 사용자 셸에 남아 실제 녹음을 실패시키는 것을 막기 위해).
+`server.js` 도 child env 에서 두 변수를 지운다 — 이중 방어.
+
+```bash
+cmake -B build-test ... -DCMAKE_CXX_FLAGS="-DMEETING_APP_TEST_HOOKS"
+cmake --build build-test -j8 --target whisper-stream
+strings build/bin/whisper-stream | grep -c WHISPER_PCM_   # 제품 빌드는 0
+```
+
 | 환경변수 | 용도 |
 |---|---|
 | `WHISPER_PCM_QUEUE_SEC` | 큐를 줄여 overflow 강제 |
-| `WHISPER_PCM_FAIL_AFTER` | N 샘플 이후 short write 로 취급 |
+| `WHISPER_PCM_FAIL_AFTER` | N 샘플까지만 실제로 기록 (진짜 short write) |
 
 ```bash
 # writer 영구 차단 — 콜백이 밀리지 않는지 확인
@@ -75,7 +87,12 @@ WHISPER_PCM_FAIL_AFTER=80000 whisper-stream --json --pcm-out /tmp/t.f32 ...
 | 정상 | 214,016 | = | = | false | false | 0 | 29.5µs |
 | writer 영구 차단 | 215,040 | = | 2,048 | false | true | 7 | **38.0µs** |
 | 큐 2초 | 221,184 | **32,768** | 0 | **true** | true | 7 | 329.5µs |
-| short write | 221,184 | = | **80,000** | false | **true** | 7 | 100.3µs |
+| short write | 103,424 | = | **80,000** | false | **true** | 7 | 32.3µs |
+
+short write 는 `file_size 320,000 == written 80,000 × 4` 까지 확인했다.
+
+**종료시간:** sink 차단 + SIGTERM → **5초에 exit 7**. 서버의 graceful 유예는 **8초** 이상이어야 한다
+(3초면 stats 를 받기 전에 SIGKILL 된다).
 
 writer 가 영구 차단돼도 콜백 최대 38µs — **콜백은 writer 를 기다리지 않는다.**
 overflow 는 `captured > queued`, short write 는 `queued > written` 으로 구분된다.
