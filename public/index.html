@@ -754,7 +754,12 @@ async function startRecording() {
 
     startTime = Date.now();
     timerInterval = setInterval(updateTimer, 1000);
-  } catch (err) { showError(err.message); }
+  } catch (err) {
+    // pause/stop 과 동일하게 상태를 다시 읽어 버튼을 복구한다.
+    // WebSocket 이 끊겼거나 status 이벤트를 놓치면 버튼이 잠긴 채 남는다.
+    showError(err.message);
+    await refreshState();
+  }
 }
 
 async function pauseRecording() {

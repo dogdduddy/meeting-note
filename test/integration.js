@@ -48,6 +48,19 @@ function req(p, method = "POST", body = null) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 상태가 목표에 도달할 때까지 기다린다
+async function waitState(target, timeoutMs = 20000) {
+  const t0 = Date.now();
+  let last = null;
+  while (Date.now() - t0 < timeoutMs) {
+    const s = await req("/api/status", "GET");
+    last = s.body && s.body.state;
+    if (last === target) return true;
+    await sleep(150);
+  }
+  throw new Error(`상태가 ${target} 이 되지 않았다 (현재: ${last})`);
+}
+
 async function startServer(env = {}) {
   port = await freePort();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mint-"));
@@ -231,9 +244,17 @@ async function t(name, envOrFn, maybeFn) {
 
   await t("같은 세션 두 개가 서로 다른 폴더를 쓴다", async (srv) => {
     const a = await req("/api/start", "POST", {});
-    await req("/api/stop");
+    assert.strictEqual(a.status, 200, a.raw);
+    const sa = await req("/api/stop");
+    assert.strictEqual(sa.status, 200, sa.raw);
+    await waitState("idle");
+
     const b = await req("/api/start", "POST", {});
-    await req("/api/stop");
+    assert.strictEqual(b.status, 200, `두 번째 start 실패: ${b.raw}`);
+    const sb = await req("/api/stop");
+    assert.strictEqual(sb.status, 200, sb.raw);
+    await waitState("idle");
+
     assert.notStrictEqual(a.body.meetingDir, b.body.meetingDir, "같은 폴더를 재사용했다");
   });
 
@@ -290,31 +311,87 @@ async function t(name, envOrFn, maybeFn) {
     assert.strictEqual(stop.status, 200, stop.raw);
     // 후처리(PROCESSING) 중에는 새 회의를 막는다
     const again = await req("/api/start", "POST", {});
-    assert.ok([409, 200].includes(again.status), `예상 밖 상태: ${again.status}`);
-    if (again.status === 200) {
-      // 후처리가 이미 끝난 경우 — 폴더가 달라야 한다
-      assert.notStrictEqual(again.body.meetingDir, stop.body.meetingDir);
-    }
+    assert.strictEqual(again.status, 409, `후처리 중 start 는 409 여야 한다 (${again.status})`);
+    await waitState("idle");
   });
 
   await t("과거 회의 GET 이 활성 세션 경로를 바꾸지 않는다", async (srv) => {
     const first = await req("/api/start", "POST", {});
-    await req("/api/stop");
-    await sleep(600);
+    assert.strictEqual(first.status, 200, first.raw);
+    const s1 = await req("/api/stop");
+    assert.strictEqual(s1.status, 200, s1.raw);
+    await waitState("idle");
 
     const second = await req("/api/start", "POST", {});
-    if (second.status !== 200) return;   // 후처리 중이면 건너뛴다
+    assert.strictEqual(second.status, 200, `두 번째 start 실패: ${second.raw}`);
     const activeDir = second.body.meetingDir;
 
     const list = await req("/api/meetings", "GET");
     const oldId = path.basename(first.body.meetingDir);
     await req(`/api/meetings/${oldId}`, "GET");
 
-    await req("/api/stop");
+    const s2 = await req("/api/stop");
+    assert.strictEqual(s2.status, 200, s2.raw);
+    await waitState("idle");
     // 활성 세션의 산출물이 조회한 과거 폴더가 아니라 자기 폴더에 있어야 한다
     assert.ok(fs.existsSync(path.join(activeDir, "capture_report.json")),
       `활성 세션 폴더에 capture_report 가 없다: ${activeDir}`);
+    assert.ok(fs.existsSync(path.join(activeDir, "precise.txt")), "활성 세션에 precise.txt 없음");
   });
+
+  await t("후처리가 실제로 완료되고 precise/merged 에 결과가 들어간다",
+    { FAKE_CLI_TEXT: "MARKER_ALPHA_9137", FAKE_CLI_DELAY_MS: "700", FAKE_CLI_SPLIT: "1" },
+    async (srv) => {
+      let r = await req("/api/start", "POST", {});
+      assert.strictEqual(r.status, 200, r.raw);
+      const dir1 = r.body.meetingDir;
+
+      const stop = await req("/api/stop");
+      assert.strictEqual(stop.status, 200, stop.raw);
+
+      // 응답 직후에는 후처리 중이어야 한다
+      const st = await req("/api/status", "GET");
+      assert.strictEqual(st.body.state, "processing", `stop 직후 상태: ${st.body.state}`);
+
+      // 후처리 중 새 start 는 **반드시** 409
+      const blocked = await req("/api/start", "POST", {});
+      assert.strictEqual(blocked.status, 409, `후처리 중 start 가 ${blocked.status}`);
+
+      await waitState("idle");
+
+      // 서버가 살아 있어야 한다 (후처리 중 예외로 죽으면 여기서 잡힌다)
+      const alive = await req("/api/status", "GET");
+      assert.strictEqual(alive.status, 200, "후처리 중 서버가 죽었다");
+
+      const precise = path.join(dir1, "precise.txt");
+      const merged = path.join(dir1, "merged.txt");
+      assert.ok(fs.existsSync(precise), "precise.txt 없음");
+      assert.ok(fs.existsSync(merged), "merged.txt 없음");
+      // chunk 를 쪼개 보냈으므로 경계 파싱이 깨지면 여기서 잡힌다
+      assert.ok(fs.readFileSync(precise, "utf-8").includes("MARKER_ALPHA_9137"),
+        `precise.txt 내용: ${fs.readFileSync(precise, "utf-8")}`);
+      assert.ok(fs.readFileSync(merged, "utf-8").includes("MARKER_ALPHA_9137"), "merged.txt 에 마커 없음");
+
+      // 두 번째 회의는 첫 번째 파일을 건드리지 않는다
+      const before = fs.readFileSync(precise, "utf-8");
+      const r2 = await req("/api/start", "POST", {});
+      assert.strictEqual(r2.status, 200, `후처리 완료 후 start 실패: ${r2.raw}`);
+      assert.notStrictEqual(r2.body.meetingDir, dir1);
+      const stop2 = await req("/api/stop");
+      assert.strictEqual(stop2.status, 200, stop2.raw);
+      await waitState("idle");
+      assert.strictEqual(fs.readFileSync(precise, "utf-8"), before, "첫 회의 파일이 변경됐다");
+    });
+
+  await t("SIGTERM 을 무시하는 whisper-cli 도 서버 종료 시 정리된다",
+    { FAKE_CLI_IGNORE_SIGTERM: "1", FAKE_CLI_DELAY_MS: "60000" },
+    async (srv) => {
+      await req("/api/start", "POST", {});
+      const stop = await req("/api/stop");
+      assert.strictEqual(stop.status, 200, stop.raw);
+      await sleep(500);   // whisper-cli 가 떠 있는 상태
+      // teardown 이 SIGKILL 까지 해서 고아를 남기지 않는지는 아래 총계에서 확인한다
+    });
 
   const leftover = countFakeChildren();
   console.log(`\n테스트 종료 후 남은 fake 자식: ${leftover}`);

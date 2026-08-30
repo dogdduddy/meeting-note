@@ -107,6 +107,7 @@ function isHallucination(text) {
 // ─── 상태 ───────────────────────────────────────────
 let whisperStreamProc = null;
 let whisperCliProc = null;
+const activeFfmpeg = new Set();   // 변환·concat 자식도 종료 시 정리한다
 let isRecording = false;
 let isPaused = false;
 let currentMeetingDir = null;
@@ -157,9 +158,15 @@ async function shutdown(sig) {
   } catch (err) {
     console.error(`[System] 정리 중 오류: ${err.message}`);
   }
-  if (whisperCliProc) {
-    try { whisperCliProc.kill("SIGTERM"); } catch (_) {}
-  }
+  // whisper-cli 와 ffmpeg 도 실제로 죽을 때까지 기다린다.
+  // SIGTERM 을 보내고 바로 exit 하면 제품 프로세스가 고아가 될 수 있다.
+  const kids = [whisperCliProc, ...activeFfmpeg].filter(Boolean);
+  await Promise.all(kids.map((p) => new Promise((resolve) => {
+    if (p.exitCode !== null || p.signalCode !== null) { resolve(); return; }
+    const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch (_) {} resolve(); }, 3000);
+    p.once("exit", () => { clearTimeout(timer); resolve(); });
+    try { p.kill("SIGTERM"); } catch (_) { clearTimeout(timer); resolve(); }
+  })));
   process.exit(0);
 }
 process.on("SIGTERM", () => { shutdown("SIGTERM"); });
@@ -567,7 +574,7 @@ async function finishPart(part) {
   }
 
   try {
-    await convertPcmToWav(part.pcmPath, part.wavPath);
+    await convertPcmToWav(part.pcmPath, part.wavPath, 16000, activeFfmpeg);
     const frames = wavFrameCount(part.wavPath);
     if (frames !== part.stats.written_samples) {
       throw new Error(`WAV 샘플 수 불일치: ${frames} != ${part.stats.written_samples}`);
@@ -587,6 +594,14 @@ async function finishPart(part) {
 }
 
 // ─── whisper-cli 정밀 변환 ──────────────────────────
+function cleanWhisperLine(rawLine) {
+  return rawLine
+    .replace(/\[\d{2}:\d{2}[:\.][\d.]+ --> \d{2}:\d{2}[:\.][\d.]+\]\s*/g, "")
+    .replace(/\[.*?\]/g, "")
+    .replace(/^[\s\-–—]+/, "")
+    .trim();
+}
+
 // 전역 transcriptLines 를 만지지 않고 **결과 배열을 반환**한다.
 // stop 응답 이후에도 후처리가 계속되므로, 그 사이 새 회의가 시작되면
 // 이전 회의의 정밀 결과가 새 회의로 섞일 수 있다.
@@ -610,22 +625,10 @@ function runWhisperCli(wavPath, prompt) {
     let stdout = "";
     let stderr = "";
 
+    // stdout 을 끝까지 모아 close 에서 한 번에 파싱한다.
+    // chunk 마다 split("\n") 하면 chunk 경계에서 문장이 잘린다.
     whisper.stdout.on("data", (chunk) => {
-      const text = chunk.toString();
-      stdout += text;
-
-      // 정밀 변환 결과도 실시간으로 라인별 파싱
-      const lines = text.split("\n").filter((l) => l.trim());
-      for (const line of lines) {
-        const cleaned = line
-          .replace(/\[\d{2}:\d{2}[:\.][\d.]+ --> \d{2}:\d{2}[:\.][\d.]+\]\s*/g, "")
-          .replace(/\[.*?\]/g, "")
-          .replace(/^[\s\-–—]+/, "")
-          .trim();
-        if (cleaned.length >= 3 && !isHallucination(cleaned)) {
-          lines.push({ time: kstISO(), text: cleaned });
-        }
-      }
+      stdout += chunk.toString();
     });
 
     whisper.stderr.on("data", (chunk) => {
@@ -639,8 +642,17 @@ function runWhisperCli(wavPath, prompt) {
     whisper.on("close", (code) => {
       console.log(`[System] Whisper-cli 종료 (exit code: ${code})`);
       if (whisperCliProc === whisper) whisperCliProc = null;
-      if (code === 0) resolve({ stdout, lines });
-      else reject(new Error(`whisper-cli 실패 (code: ${code}): ${stderr}`));
+      if (code !== 0) {
+        reject(new Error(`whisper-cli 실패 (code: ${code}): ${stderr}`));
+        return;
+      }
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const cleaned = cleanWhisperLine(rawLine);
+        if (cleaned.length >= 3 && !isHallucination(cleaned)) {
+          lines.push({ time: kstISO(), text: cleaned });
+        }
+      }
+      resolve({ stdout, lines });
     });
 
     whisper.on("error", (err) => {
@@ -988,6 +1000,8 @@ app.post("/api/stop", async (req, res) => {
       fs.writeFileSync(listPath, partWavs.map((p) => `file '${path.resolve(p)}'`).join("\n"), "utf-8");
       await new Promise((resolve, reject) => {
         const concat = spawn("ffmpeg", ["-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", fullWavPath]);
+        activeFfmpeg.add(concat);
+        concat.on("exit", () => activeFfmpeg.delete(concat));
         let err = "";
         concat.stderr.on("data", (d) => { err += d.toString(); });
         concat.on("close", (code) => {
