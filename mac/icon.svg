@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 회의록 앱 아이콘: 스프링 메모장 + 연필.
+       배경을 캔버스 전체에 꽉 채운다. macOS 26 은 투명 여백·둥근 모서리가 있는 옛 방식 아이콘을
+       흰 테두리 안에 작게 넣어 버리고, 꽉 찬 사각형이면 시스템이 직접 둥근 모양으로 자른다. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFF6DC"/>
+      <stop offset="1" stop-color="#FCE7B0"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="1024" height="1024" fill="url(#bg)"/>
+
+  <!-- 원래 824px 격자로 그린 그림을 꽉 찬 캔버스에 맞게 키운다 -->
+  <g transform="translate(512 512) scale(1.1) translate(-512 -512)"
+     stroke="#4A2C21" stroke-linecap="round" stroke-linejoin="round">
+    <!-- 메모장 -->
+    <g transform="rotate(-10 470 540)">
+      <rect x="250" y="250" width="440" height="560" rx="38" fill="#FFFFFF" stroke-width="34"/>
+      <!-- 줄 -->
+      <g stroke-width="30">
+        <line x1="335" y1="420" x2="605" y2="420"/>
+        <line x1="335" y1="505" x2="605" y2="505"/>
+        <line x1="335" y1="590" x2="560" y2="590"/>
+        <line x1="335" y1="675" x2="520" y2="675"/>
+      </g>
+      <!-- 스프링 고리 -->
+      <g stroke-width="26" fill="none">
+        <path d="M 360 300 v -60 a 34 34 0 0 1 68 0 v 40"/>
+        <path d="M 512 300 v -60 a 34 34 0 0 1 68 0 v 40"/>
+      </g>
+      <g fill="#B9B4AE" stroke="none">
+        <circle cx="394" cy="300" r="20"/>
+        <circle cx="546" cy="300" r="20"/>
+      </g>
+    </g>
+
+    <!-- 연필 -->
+    <g transform="rotate(28 700 560)">
+      <rect x="650" y="320" width="100" height="370" rx="10" fill="#F7D44C" stroke-width="30"/>
+      <line x1="700" y1="345" x2="700" y2="665" stroke="#E2B92E" stroke-width="14"/>
+      <path d="M 650 690 L 700 800 L 750 690 Z" fill="#F5DDB8" stroke-width="30"/>
+      <path d="M 684 765 L 700 800 L 716 765 Z" fill="#4A2C21" stroke-width="10"/>
+      <rect x="650" y="285" width="100" height="45" rx="10" fill="#E98A8A" stroke-width="30"/>
+    </g>
+  </g>
+</svg>

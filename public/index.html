@@ -436,7 +436,7 @@ function connectWS() {
           document.getElementById("summaryStatus").textContent = data.summarizing ? "생성 중..." : "완료";
           if (data.summarizing) {
             document.getElementById("summaryPanel").innerHTML =
-              '<div class="empty"><div class="loading"><div class="loading-dot"></div><div class="loading-dot"></div><div class="loading-dot"></div></div><br>Gemini가 요약을 생성하고 있습니다...</div>';
+              '<div class="empty"><div class="loading"><div class="loading-dot"></div><div class="loading-dot"></div><div class="loading-dot"></div></div><br>Claude가 회의록을 작성하고 있습니다...</div>';
             document.getElementById("summaryActions").style.display = "none";
           }
         }

@@ -74,6 +74,8 @@ async function startServer(env = {}) {
       PORT: String(port),
       WHISPER_STREAM_BIN: path.join(ROOT, "test", "fake-whisper-stream.js"),
       WHISPER_CLI_BIN: path.join(ROOT, "test", "fake-whisper-cli.js"),
+      CLAUDE_BIN: path.join(ROOT, "test", "fake-claude.js"),   // 실제 claude 를 부르지 않는다
+      NOTIFY: "off",                                            // 테스트마다 맥 알림을 띄우지 않는다
       STREAM_MODEL_PATH: modelStub,
       CLI_MODEL_PATH: modelStub,
       MEETINGS_DIR: path.join(tmp, "meetings"),
@@ -274,15 +276,21 @@ async function t(name, envOrFn, maybeFn) {
   });
 
   {
-    // 실행 권한 없는 파일을 whisper-stream 으로 지정 → spawn 이 EACCES 로 실패한다.
-    // error 뒤에 close 가 와도 CPU 재시도를 시작하면 안 된다 (고아 방지).
+    // spawn 이 EACCES 로 실패할 때 error 뒤에 close 가 와도 CPU 재시도를 시작하면 안 된다
+    // (고아 방지).
+    //
+    // 예전에는 0644 파일을 fixture 로 썼지만, 이제 ensureExecutable 이 그런 파일을
+    // chmod 로 복구해버리므로 spawn 까지 가지 않는다. 그러면 이 테스트는 "readiness 전
+    // 종료" 라는 **다른 경로**로 통과해 정작 spawn error 를 검증하지 못한다.
+    // 그래서 권한으로 되돌릴 수 없는 대상 — 디렉터리 — 를 지정한다.
+    // 디렉터리는 X_OK 검사를 통과(탐색 가능)하므로 ensureExecutable 이 손대지 않고,
+    // spawn 은 EACCES 로 실패한다.
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mint-noexec-"));
     const noexec = path.join(tmp, "not-executable");
-    fs.writeFileSync(noexec, "#!/bin/sh\necho hi\n");
-    fs.chmodSync(noexec, 0o644);   // 실행 권한 없음
+    fs.mkdirSync(noexec);
 
     const before = countFakeChildren();
-    await t("spawn error (실행 권한 없는 바이너리) → 고아 CPU 프로세스 없음",
+    await t("spawn error (실행할 수 없는 대상) → 고아 CPU 프로세스 없음",
       { WHISPER_STREAM_BIN: noexec }, async (srv) => {
         const r = await req("/api/start", "POST", {});
         assert.notStrictEqual(r.status, 200, `실패해야 한다: ${r.raw}`);
@@ -290,6 +298,28 @@ async function t(name, envOrFn, maybeFn) {
         const st = await req("/api/status", "GET");
         assert.strictEqual(st.body.state, "failed", `상태: ${st.body.state}`);
         assert.strictEqual(countFakeChildren(), before, "고아 fake 프로세스가 생겼다");
+      });
+  }
+
+  {
+    // 이 프로젝트는 Google Drive 동기화 폴더 안에 있고, Drive 가 바이너리를 다시
+    // 내려받으면 실행 비트가 날아간다. 실제로 3.7시간 녹음을 마친 직후 정밀 STT 가
+    // `spawn build/bin/whisper-cli EACCES` 로 전멸한 적이 있다.
+    // existsSync 만 보던 /api/start 는 이것을 통과시켰다 — 파일은 있었으니까.
+    // 이제 /api/start 가 실행 비트까지 확인하고 복구한다.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mint-norepair-"));
+    const stripped = path.join(tmp, "fake-whisper-stream.js");
+    fs.copyFileSync(path.join(__dirname, "fake-whisper-stream.js"), stripped);
+    fs.chmodSync(stripped, 0o644);   // Drive 가 실행 비트를 떨어뜨린 상태
+
+    await t("실행 비트가 유실된 바이너리는 start 전에 복구된다",
+      { WHISPER_STREAM_BIN: stripped }, async (srv) => {
+        const r = await req("/api/start", "POST", {});
+        assert.strictEqual(r.status, 200, `복구 후 시작해야 한다: ${r.raw}`);
+        assert.ok(fs.statSync(stripped).mode & 0o111, "실행 비트가 복구되지 않았다");
+        const st = await req("/api/status", "GET");
+        assert.strictEqual(st.body.whisperStreamExecutable, true, "status 가 실행 가능으로 보고하지 않는다");
+        await req("/api/stop");
       });
   }
 
@@ -372,6 +402,15 @@ async function t(name, envOrFn, maybeFn) {
         `precise.txt 내용: ${fs.readFileSync(precise, "utf-8")}`);
       assert.ok(fs.readFileSync(merged, "utf-8").includes("MARKER_ALPHA_9137"), "merged.txt 에 마커 없음");
 
+      // merge 뒤 회의록이 자동 생성된다 — 원문을 담아 지정 모델·도구 없이 호출했는지 본다
+      const summary = path.join(dir1, "summary.md");
+      for (let i = 0; i < 40 && !fs.existsSync(summary); i++) await sleep(100);
+      assert.ok(fs.existsSync(summary), "summary.md 가 자동 생성되지 않았다");
+      const sm = fs.readFileSync(summary, "utf-8");
+      assert.ok(sm.includes("--model claude-opus-5-5"), `모델 인자 누락: ${sm}`);
+      assert.ok(sm.includes("--tools "), `도구 비활성화 인자 누락: ${sm}`);
+      assert.ok(sm.includes("input-has-precise: true"), `원문이 프롬프트에 없다: ${sm}`);
+
       // 두 번째 회의는 첫 번째 파일을 건드리지 않는다
       const before = fs.readFileSync(precise, "utf-8");
       const r2 = await req("/api/start", "POST", {});
@@ -382,6 +421,31 @@ async function t(name, envOrFn, maybeFn) {
       await waitState("idle");
       assert.strictEqual(fs.readFileSync(precise, "utf-8"), before, "첫 회의 파일이 변경됐다");
     });
+
+  await t("회의록 생성이 실패해도 후처리 결과는 남고 summary.md 는 만들지 않는다",
+    { FAKE_CLAUDE_FAIL: "1" }, async (srv) => {
+      const r = await req("/api/start", "POST", {});
+      const dir = r.body.meetingDir;
+      const stop = await req("/api/stop");
+      assert.strictEqual(stop.status, 200, stop.raw);
+      await waitState("idle");
+      await sleep(800);
+      assert.ok(fs.existsSync(path.join(dir, "merged.txt")), "merged.txt 없음");
+      assert.ok(!fs.existsSync(path.join(dir, "summary.md")), "실패했는데 summary.md 가 생겼다");
+      assert.ok(srv.getLog().includes("Claude 회의록 실패"), "실패 로그가 없다");
+      const again = await req("/api/start", "POST", {});
+      assert.strictEqual(again.status, 200, `요약 실패 뒤 새 회의를 시작할 수 없다: ${again.raw}`);
+      await req("/api/stop");
+      await waitState("idle");
+    });
+
+  await t("CLAUDE_SUMMARY=off 면 회의록을 만들지 않는다", { CLAUDE_SUMMARY: "off" }, async (srv) => {
+    const r = await req("/api/start", "POST", {});
+    await req("/api/stop");
+    await waitState("idle");
+    await sleep(800);
+    assert.ok(!fs.existsSync(path.join(r.body.meetingDir, "summary.md")), "꺼져 있는데 summary.md 가 생겼다");
+  });
 
   await t("SIGTERM 을 무시하는 whisper-cli 도 서버 종료 시 정리된다",
     { FAKE_CLI_IGNORE_SIGTERM: "1", FAKE_CLI_DELAY_MS: "60000" },

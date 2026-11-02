@@ -7,6 +7,8 @@ const fs = require("fs");
 const os = require("os");
 const { createStreamParser } = require("./lib/ndjson");
 const { evaluatePart, convertPcmToWav, wavFrameCount, BYTES_PER_SAMPLE } = require("./lib/capture");
+const { summarizeMeeting, resolveClaudeBin } = require("./lib/claude-summary");
+const { notify } = require("./lib/notify");
 
 // ─── 설정 ───────────────────────────────────────────
 const PORT = Number(process.env.PORT) || 3456;
@@ -30,6 +32,11 @@ const MEETINGS_DIR = process.env.MEETINGS_DIR || "meetings";
 // 회의 폴더는 Google Drive 아래라 동기화 지연이 writer 를 막을 수 있다.
 // 무결성 검증을 통과한 뒤에만 WAV 로 변환해 회의 폴더에 넣는다.
 const WORK_ROOT = path.join(os.tmpdir(), "meeting-app-capture");
+
+// 후처리(merge) 직후 Claude Code CLI 로 summary.md 를 자동 생성한다.
+// 사용자 결정(2026-10-30)으로 PLAN.md 의 "외부 AI 미사용" 원칙에서 요약 단계만 예외로 둔다.
+// 회의 전문이 claude CLI(로그인한 계정)로 전송된다. CLAUDE_SUMMARY=off 로 끈다.
+const CLAUDE_SUMMARY_ENABLED = process.env.CLAUDE_SUMMARY !== "off";
 
 // ─── KST 시간 유틸 ──────────────────────────────────
 function kstNow() {
@@ -107,6 +114,8 @@ function isHallucination(text) {
 // ─── 상태 ───────────────────────────────────────────
 let whisperStreamProc = null;
 let whisperCliProc = null;
+let claudeSummaryProc = null;
+let autoSummaryRunning = 0;   // 회의록 작성 중인 회의 수 (연달아 끝낸 회의는 겹칠 수 있다)
 const activeFfmpeg = new Set();   // 변환·concat 자식도 종료 시 정리한다
 let isRecording = false;
 let isPaused = false;
@@ -160,7 +169,7 @@ async function shutdown(sig) {
   }
   // whisper-cli 와 ffmpeg 도 실제로 죽을 때까지 기다린다.
   // SIGTERM 을 보내고 바로 exit 하면 제품 프로세스가 고아가 될 수 있다.
-  const kids = [whisperCliProc, ...activeFfmpeg].filter(Boolean);
+  const kids = [whisperCliProc, claudeSummaryProc, ...activeFfmpeg].filter(Boolean);
   await Promise.all(kids.map((p) => new Promise((resolve) => {
     if (p.exitCode !== null || p.signalCode !== null) { resolve(); return; }
     const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch (_) {} resolve(); }, 3000);
@@ -647,6 +656,39 @@ async function finishPart(part) {
   return part;
 }
 
+// ─── 바이너리 실행 권한 ─────────────────────────────
+// 이 프로젝트는 Google Drive 동기화 폴더 안에 있다. Drive 가 바이너리를 다시 내려받으면
+// 실행 비트가 날아가고, spawn 은 EACCES 로 죽는다 (실측: 3.7시간 녹음을 마친 직후
+// 정밀 STT 단계에서 `spawn build/bin/whisper-cli EACCES`).
+// existsSync 만으로는 이 상태를 못 잡는다 — 파일은 분명히 있다.
+//
+// 그래서 두 곳에서 본다.
+//   1. /api/start — 녹음을 시작하기 전에 막아야 한다. 3.7시간 떠든 뒤에 알게 되면 늦다.
+//   2. spawn 직전 — 회의 도중 Drive 가 권한을 떨어뜨릴 수 있으므로 그때 복구한다.
+// 복구는 chmod 한 번으로 끝나는 문제이니, 실패를 보고하기 전에 직접 고쳐본다.
+function ensureExecutable(binPath) {
+  if (!fs.existsSync(binPath)) {
+    return { ok: false, error: `실행 파일을 찾을 수 없습니다: ${binPath}` };
+  }
+  try {
+    fs.accessSync(binPath, fs.constants.X_OK);
+    return { ok: true, repaired: false };
+  } catch {
+    // 실행 비트만 없는 상태. 소유자가 우리이면 chmod 로 되돌릴 수 있다.
+  }
+  try {
+    fs.chmodSync(binPath, 0o755);
+    fs.accessSync(binPath, fs.constants.X_OK);
+    console.log(`[System] 실행 권한 복구: ${binPath} (Google Drive 동기화로 유실된 것으로 보임)`);
+    return { ok: true, repaired: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `실행 권한이 없고 복구에도 실패했습니다: ${binPath} — chmod +x 로 직접 고쳐주세요 (${err.message})`,
+    };
+  }
+}
+
 // ─── whisper-cli 정밀 변환 ──────────────────────────
 function cleanWhisperLine(rawLine) {
   return rawLine
@@ -668,9 +710,28 @@ function runWhisperCli(wavPath, prompt) {
       "-l", "ko",
       "-bs", "5",
       "-bo", "5",
-      "--no-timestamps",
+      // 타임스탬프를 **끄지 않는다**. --no-timestamps 를 주면 whisper-cli 가 개행 없이
+      // 한 줄로 내보내고, 아래 stdout.split(/\r?\n/) 이 1줄만 만들어 세그먼트별
+      // isHallucination 이 통째로 무력화된다 (13223초 회의에서 실측: 22906자가 1줄).
+      // cleanWhisperLine 의 타임스탬프 제거 정규식과 test/fake-whisper-cli.js 의
+      // 출력 형식이 둘 다 타임스탬프 있는 출력을 전제한다.
+      //
+      // -mc 0: 이전 세그먼트 출력을 다음 창의 프롬프트로 싣지 않는다. 기본값(-1)이면
+      // 한 번 생긴 반복이 자기 출력을 컨텍스트로 되먹여 무한 증폭된다 (실측: 같은 회의에서
+      // "I'm going to go" 1168회, 출력의 89%). 조용한 입력일 때 특히 잘 터진다.
+      "-mc", "0",
     ];
-    if (prompt) args.push("--prompt", prompt);
+    // -mc 0 은 이전 텍스트 컨텍스트를 모두 버리므로 초기 프롬프트도 함께 날아간다.
+    // --carry-initial-prompt 는 초기 프롬프트만 매 창에 다시 붙인다 (이전 출력은 안 붙는다).
+    // 따라서 도메인 어휘 유도는 유지되고 루프 되먹임은 차단된다.
+    if (prompt) args.push("--prompt", prompt, "--carry-initial-prompt");
+
+    // 녹음은 이미 끝난 시점이다. 여기서 EACCES 로 죽으면 회의 전체의 정밀 STT 를 잃는다.
+    const exec = ensureExecutable(WHISPER_CLI);
+    if (!exec.ok) {
+      reject(new Error(exec.error));
+      return;
+    }
 
     console.log(`[System] Whisper-cli 실행: ${args.join(" ")}`);
 
@@ -853,9 +914,14 @@ app.get("/api/status", (req, res) => {
     lineCount: realtimeLines.length,
     whisperExists: fs.existsSync(WHISPER_CLI),
     whisperStreamExists: fs.existsSync(WHISPER_STREAM),
+    // 존재와 실행 가능은 별개다 — Drive 동기화가 실행 비트만 떨어뜨릴 수 있다.
+    whisperExecutable: ensureExecutable(WHISPER_CLI).ok,
+    whisperStreamExecutable: ensureExecutable(WHISPER_STREAM).ok,
     modelExists: fs.existsSync(CLI_MODEL),
     streamModelExists: fs.existsSync(STREAM_MODEL),
     whisperDir: __dirname,
+    // 맥 앱이 종료 전에 확인한다 — 회의록 작성 중에 서버를 내리면 작업이 사라진다
+    summarizing: autoSummaryRunning > 0,
   });
 });
 
@@ -868,8 +934,15 @@ app.post("/api/start", async (req, res) => {
     return reject409(res, [S.IDLE]);
   }
 
-  if (!fs.existsSync(WHISPER_CLI)) {
-    return res.status(500).json({ error: `whisper-cli를 찾을 수 없습니다: ${WHISPER_CLI}` });
+  // 존재 여부만 보지 않고 실행 가능한지까지 본다. 회의를 다 끝낸 뒤 EACCES 로
+  // 정밀 STT 가 통째로 날아가는 것을 여기서 막는다.
+  const cliExec = ensureExecutable(WHISPER_CLI);
+  if (!cliExec.ok) {
+    return res.status(500).json({ error: cliExec.error });
+  }
+  const streamExec = ensureExecutable(WHISPER_STREAM);
+  if (!streamExec.ok) {
+    return res.status(500).json({ error: streamExec.error });
   }
   if (!fs.existsSync(CLI_MODEL)) {
     return res.status(500).json({ error: `정밀 STT 모델을 찾을 수 없습니다: ${CLI_MODEL}` });
@@ -1152,12 +1225,64 @@ app.post("/api/stop", async (req, res) => {
 
     broadcast("transcribing", { status: "done" });
     setState(S.IDLE);   // 후처리 완료 — 이제 새 회의를 시작할 수 있다
+
+    // STEP 3: 회의록 — 수 분 걸리므로 새 회의를 막지 않고 뒤에서 돈다.
+    // sess.meetingDir 만 쓰므로 그 사이 새 회의가 시작돼도 섞이지 않는다.
+    if (CLAUDE_SUMMARY_ENABLED) runAutoSummary(sess.meetingDir);
   } catch (err) {
     console.error(`[Error] ${err.message}`);
     setState(S.IDLE);
     broadcast("transcribing", { status: "error", message: err.message });
   }
 });
+
+// ─── Claude 회의록 자동 생성 ────────────────────────
+async function runAutoSummary(meetingDir) {
+  const claudeBin = resolveClaudeBin();
+  // 경로로 지정된 바이너리는 Drive 동기화로 실행 비트가 빠졌을 수 있다 (whisper 와 같은 사정)
+  if (claudeBin.includes("/")) {
+    const exec = ensureExecutable(claudeBin);
+    if (!exec.ok) {
+      broadcast("recording-error", { message: `회의록 생성 실패: ${exec.error}` });
+      notify("회의록 생성 실패", exec.error, { sound: "Basso" });
+      return;
+    }
+  }
+
+  console.log(`[System] Claude 회의록 생성 시작: ${meetingDir}`);
+  broadcast("status", { summarizing: true });
+  autoSummaryRunning++;
+  try {
+    const r = await summarizeMeeting(meetingDir, {
+      claudeBin,
+      onSpawn: (proc) => {
+        claudeSummaryProc = proc;
+        proc.once("exit", () => { if (claudeSummaryProc === proc) claudeSummaryProc = null; });
+      },
+    });
+    const cost = typeof r.costUSD === "number" ? `, $${r.costUSD.toFixed(2)}` : "";
+    console.log(`[System] Claude 회의록 완료: ${r.summaryPath} (${r.model}${cost})`);
+    broadcast("status", { summarizing: false });
+    notify("회의록 정리 완료", `${path.basename(meetingDir)} · 클릭하면 summary.md 를 엽니다`, {
+      openPath: r.summaryPath,
+    });
+    // 그 사이 다른 회의를 보고 있으면 패널을 덮어쓰지 않는다
+    if (!currentMeetingDir || currentMeetingDir === meetingDir) {
+      broadcast("summary", { content: r.content });
+    }
+  } catch (err) {
+    console.error(`[Error] Claude 회의록 실패: ${err.message}`);
+    broadcast("status", { summarizing: false });
+    notify("회의록 생성 실패", `${path.basename(meetingDir)} · node summarize.js 로 다시 만들 수 있습니다`, {
+      sound: "Basso",
+    });
+    broadcast("recording-error", {
+      message: `회의록 생성 실패: ${err.message} — 나중에 \`node summarize.js ${meetingDir}\` 로 다시 만들 수 있습니다`,
+    });
+  } finally {
+    autoSummaryRunning--;
+  }
+}
 
 // ─── API: 요약 ──────────────────────────────────────
 app.post("/api/summarize", async (req, res) => {
@@ -1303,5 +1428,12 @@ server.listen(PORT, () => {
   console.log("  ╚══════════════════════════════════════════╝");
   console.log("");
   console.log("  파이프라인: 실시간STT → 정밀STT → (로컬 병합 미구현: 정밀 결과 사용)");
+
+  // 서버가 뜨는 시점에 실행 비트를 확인하고, 없으면 지금 복구한다.
+  // 녹음을 시작하기 전에 알아야 의미가 있다 (/api/start 도 다시 확인한다).
+  for (const bin of [WHISPER_CLI, WHISPER_STREAM]) {
+    const r = ensureExecutable(bin);
+    if (!r.ok) console.log(`  ⚠️  ${r.error}`);
+  }
   console.log("");
 });

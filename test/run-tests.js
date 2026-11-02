@@ -332,7 +332,52 @@ console.log("\n[4] f32 → WAV 변환");
     assert.strictEqual(count, 1, `case "status" 가 ${count}개`);
   });
 
-  console.log("\n[6] API — 바이너리/모델 부재 시 녹음 성공을 반환하지 않음");
+  console.log("\n[6] Claude 회의록 — 프롬프트 구성");
+  {
+    const { buildPrompt, cleanRealtime } = require("../lib/claude-summary");
+
+    t("실시간 STT 환각 줄을 걷어내고 실제 발화는 남긴다", () => {
+      const raw = ["[감사합니다]", "(끝)", "-끝-", "[구독 / 좋아요]", "글자 수를 380자로 줄이자",
+        "글자 수를 380자로 줄이자", "[끝] 이거 제일 좋아해 봐 그냥.", "-감사합니다."].join("\n");
+      assert.strictEqual(cleanRealtime(raw), "글자 수를 380자로 줄이자\n이거 제일 좋아해 봐 그냥.");
+    });
+
+    const dir = fs.mkdtempSync(path.join(tmp, "summary-"));
+    fs.writeFileSync(path.join(dir, "meta.json"),
+      JSON.stringify({ mode: "company", topic: "", startedAt: "2026-10-30T15:01:47.456+09:00" }));
+    fs.writeFileSync(path.join(dir, "capture_report.json"), JSON.stringify({
+      parts: [{ status: "accepted", stats: { written_samples: 16000 * 6228 } }],
+    }));
+    fs.writeFileSync(path.join(dir, "precise.txt"), "PRECISE_BODY 정밀 원문");
+    fs.writeFileSync(path.join(dir, "merged.txt"), "PRECISE_BODY 정밀 원문");
+    fs.writeFileSync(path.join(dir, "realtime.txt"), "[감사합니다]\nREALTIME_BODY");
+
+    t("merged 와 precise 가 같으면 원문을 한 번만 넣는다", () => {
+      const p = buildPrompt(dir);
+      assert.strictEqual(p.split("PRECISE_BODY").length - 1, 1, "같은 원문이 두 번 들어갔다");
+      assert.ok(p.includes("REALTIME_BODY") && !p.includes("[감사합니다]\nREALTIME_BODY"));
+    });
+
+    t("회의 정보(KST 일시·길이)를 템플릿에 채운다", () => {
+      const p = buildPrompt(dir);
+      assert.ok(p.includes("2026-10-30 (금) 15:01 ~ 16:45"), p.slice(0, 400));
+      assert.ok(p.includes("1시간 44분"));
+      assert.ok(!/\{\{\w+\}\}/.test(p), "치환되지 않은 placeholder 가 남았다");
+    });
+
+    t("merged 가 precise 와 다르면 둘 다 넣는다", () => {
+      fs.writeFileSync(path.join(dir, "merged.txt"), "MERGED_BODY");
+      const p = buildPrompt(dir);
+      assert.ok(p.includes("MERGED_BODY") && p.includes("PRECISE_BODY"));
+    });
+
+    t("원문이 비어 있으면 claude 를 부르기 전에 실패한다", () => {
+      const empty = fs.mkdtempSync(path.join(tmp, "summary-empty-"));
+      assert.throws(() => buildPrompt(empty), /텍스트가 부족/);
+    });
+  }
+
+  console.log("\n[7] API — 바이너리/모델 부재 시 녹음 성공을 반환하지 않음");
 
   await ta("STREAM_MODEL 이 없으면 /api/start 가 실패한다", async () => {
     // 고정 포트는 이전 실행의 잔여 프로세스와 충돌한다
