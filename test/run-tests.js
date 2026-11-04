@@ -375,6 +375,142 @@ console.log("\n[4] f32 → WAV 변환");
       const empty = fs.mkdtempSync(path.join(tmp, "summary-empty-"));
       assert.throws(() => buildPrompt(empty), /텍스트가 부족/);
     });
+
+    t("참석자가 없으면 '(입력 없음)', 있으면 명부의 별칭·팀과 함께 넣는다", () => {
+      const prevEnv = process.env.PEOPLE_FILE;
+      process.env.PEOPLE_FILE = path.join(tmp, "summary-people.json");
+      try {
+        assert.ok(buildPrompt(dir).includes("- 참석자(입력값): (입력 없음)"));
+        fs.writeFileSync(process.env.PEOPLE_FILE, JSON.stringify({
+          people: [{ name: "Jim", aliases: ["짐", "김지민"], team: "앱" }],
+        }));
+        fs.writeFileSync(path.join(dir, "meta.json"), JSON.stringify({
+          mode: "company", topic: "", startedAt: "2026-10-30T15:01:47.456+09:00",
+          participants: ["Jim", "외부손님"],
+        }));
+        const p = buildPrompt(dir);
+        assert.ok(p.includes("- 참석자(입력값): Jim (별칭: 짐, 김지민 · 팀: 앱), 외부손님"), p.slice(0, 600));
+        assert.ok(!/\{\{\w+\}\}/.test(p), "치환되지 않은 placeholder 가 남았다");
+      } finally {
+        if (prevEnv === undefined) delete process.env.PEOPLE_FILE; else process.env.PEOPLE_FILE = prevEnv;
+      }
+    });
+
+    t("명부가 깨져 있어도 회의록 프롬프트는 만들어진다", () => {
+      const prevEnv = process.env.PEOPLE_FILE;
+      process.env.PEOPLE_FILE = path.join(tmp, "broken-people.json");
+      fs.writeFileSync(process.env.PEOPLE_FILE, "{ not json");
+      try {
+        assert.ok(buildPrompt(dir).includes("- 참석자(입력값): Jim, 외부손님"));
+      } finally {
+        if (prevEnv === undefined) delete process.env.PEOPLE_FILE; else process.env.PEOPLE_FILE = prevEnv;
+      }
+    });
+  }
+
+  console.log("\n[6-1] 사람 명부 (people.json)");
+  {
+    const people = require("../lib/people");
+    const file = path.join(tmp, "people.json");
+
+    t("파일이 없으면 빈 명부, 깨진 JSON 은 오류로 알린다", () => {
+      assert.deepStrictEqual(people.loadPeople(path.join(tmp, "nope.json")), []);
+      const bad = path.join(tmp, "bad.json");
+      fs.writeFileSync(bad, "{ people: [");
+      assert.throws(() => people.loadPeople(bad), /형식 오류/);
+    });
+
+    t("손으로 쓴 형식을 너그럽게 받는다 (문자열 항목·배열 파일·중복 이름)", () => {
+      const f = path.join(tmp, "loose.json");
+      fs.writeFileSync(f, JSON.stringify(["Jim", { name: " jim " }, { name: "Alice", aliases: "앨리스", inactive: 1 }, {}]));
+      assert.deepStrictEqual(people.loadPeople(f), [
+        { name: "Jim", aliases: [] },
+        { name: "Alice", aliases: ["앨리스"], inactive: true },
+      ]);
+    });
+
+    t("등록은 기존 필드를 보존하고, 이미 있는 이름·별칭이면 새로 만들지 않는다", () => {
+      fs.writeFileSync(file, JSON.stringify({ note: "keep", people: [{ name: "Jim", aliases: ["짐"], team: "앱", extra: 1 }] }));
+      const a = people.addPerson({ name: "  Alice  " }, file);
+      assert.strictEqual(a.created, true);
+      assert.strictEqual(a.person.name, "Alice");
+      const b = people.addPerson({ name: "짐" }, file);
+      assert.strictEqual(b.created, false);
+      assert.strictEqual(b.person.name, "Jim");
+      const raw = JSON.parse(fs.readFileSync(file, "utf-8"));
+      assert.strictEqual(raw.note, "keep");
+      assert.deepStrictEqual(raw.people, [{ name: "Jim", aliases: ["짐"], team: "앱", extra: 1 }, { name: "Alice" }]);
+      assert.ok(!fs.existsSync(`${file}.tmp`), "임시 파일이 남았다");
+    });
+
+    t("빈 명부 파일이 없을 때 등록하면 새로 만든다", () => {
+      const f = path.join(tmp, "fresh-people.json");
+      people.addPerson({ name: "박도윤" }, f);
+      assert.deepStrictEqual(JSON.parse(fs.readFileSync(f, "utf-8")), { people: [{ name: "박도윤" }] });
+    });
+
+    t("참석자 입력 정리: 공백·중복(대소문자)·비배열", () => {
+      assert.deepStrictEqual(people.cleanParticipants([" Jim ", "jim", "", null, "Alice  Kim"]), ["Jim", "Alice Kim"]);
+      assert.deepStrictEqual(people.cleanParticipants("Jim"), []);
+      assert.deepStrictEqual(people.cleanParticipants(undefined), []);
+    });
+
+    t("whisper 용 이름 목록은 이름+별칭, 중복 없이, 개수 제한", () => {
+      const dirPeople = [{ name: "Jim", aliases: ["짐", "김지민"] }, { name: "Alice", aliases: ["jim"] }];
+      assert.deepStrictEqual(people.participantTerms(["Jim", "Alice", "손님"], dirPeople), ["Jim", "짐", "김지민", "Alice", "손님"]);
+      assert.strictEqual(people.participantTerms(["Jim", "Alice", "손님"], dirPeople, 2).length, 2);
+    });
+
+    t("참석 횟수와 마지막 참석자를 회의 폴더에서 센다", () => {
+      const md = fs.mkdtempSync(path.join(tmp, "stats-"));
+      const mk = (id, meta) => { fs.mkdirSync(path.join(md, id)); fs.writeFileSync(path.join(md, id, "meta.json"), JSON.stringify(meta)); };
+      mk("20261001_100000", { participants: ["Jim", "Alice"] });
+      mk("20261002_100000", { participants: ["jim"] });
+      mk("20261003_100000", { topic: "참석자 없음" });
+      fs.mkdirSync(path.join(md, "20261004_100000"));   // meta.json 없는 폴더
+      const { counts, lastParticipants } = people.participationStats(md);
+      assert.strictEqual(counts.get("jim").count, 2);
+      assert.strictEqual(counts.get("jim").last, "20261002_100000");
+      assert.strictEqual(counts.get("alice").count, 1);
+      assert.deepStrictEqual(lastParticipants, ["jim"]);
+    });
+  }
+
+  console.log("\n[6-2] UI — 참석자 자동완성 매칭");
+  {
+    const vm = require("vm");
+    const html = fs.readFileSync(path.join(__dirname, "..", "public", "index.html"), "utf-8");
+    const start = html.indexOf("const CHO =");
+    const end = html.indexOf("// 이름·별칭 중 가장 잘 맞는 것으로");
+    assert.ok(start > 0 && end > start, "index.html 에서 매칭 코드를 찾지 못했다");
+    const ctx = {};
+    vm.runInNewContext(`${html.slice(start, end)}\nthis.matchScore = matchScore;`, ctx);
+    const m = ctx.matchScore;
+
+    t("영문: 대소문자 무시, 맨 앞 > 단어 첫머리 > 중간", () => {
+      assert.strictEqual(m("Jim", "J"), 0);
+      assert.strictEqual(m("Jim", "ji"), 0);
+      assert.strictEqual(m("Alice Kim", "ki"), 1);
+      assert.strictEqual(m("Benjamin", "jam"), 2);
+      assert.strictEqual(m("Jim", "x"), -1);
+    });
+
+    t("한글: 완성형·초성·초성 섞어 쓰기", () => {
+      assert.strictEqual(m("김지민", "김지"), 0);
+      assert.strictEqual(m("김지민", "ㄱㅈ"), 0);
+      assert.strictEqual(m("김지민", "김ㅈ"), 0);
+      assert.strictEqual(m("김지민", "ㅈㅁ"), 2);
+      assert.strictEqual(m("김지민", "ㄴ"), -1);
+    });
+
+    t("한글: 조합 중인 마지막 글자 (지→짐, 박동→박도윤)", () => {
+      assert.strictEqual(m("짐", "지"), 0);
+      assert.strictEqual(m("박도윤", "박동"), 0);
+      assert.strictEqual(m("박도윤", "박돈"), -1);
+      assert.strictEqual(m("김지민", "짐"), 2, "'짐' 은 '지민' 을 치는 중일 수 있다");
+      assert.strictEqual(m("지민", "지"), 0);
+      assert.strictEqual(m("김지민", "기지"), -1, "가운데 글자는 완성된 글자로 본다");
+    });
   }
 
   console.log("\n[7] API — 바이너리/모델 부재 시 녹음 성공을 반환하지 않음");

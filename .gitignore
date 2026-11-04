@@ -5,6 +5,10 @@ node_modules/
 /models
 /meetings
 
+# 사람 명부 — 동료 실명이라 저장소에 넣지 않는다 (형식은 people.example.json)
+/people.json
+/people.json.tmp
+
 # 에디터·OS
 /.idea
 .DS_Store

@@ -1,0 +1,8 @@
+{
+  "people": [
+    { "name": "Jim", "aliases": ["짐", "김지민"], "team": "앱" },
+    { "name": "Alice", "aliases": ["앨리스", "이수아"], "team": "기획" },
+    { "name": "박도윤", "aliases": ["도윤"], "team": "서버" },
+    { "name": "Bob", "aliases": ["밥"], "inactive": true }
+  ]
+}

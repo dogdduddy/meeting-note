@@ -15,6 +15,7 @@ process.stdin.on("end", () => {
     "## [회의록] fake summary",
     `args: ${process.argv.slice(2).join(" ")}`,
     `input-has-precise: ${input.includes(process.env.FAKE_CLI_TEXT || "fake precise transcript")}`,
+    `participants-line: ${(input.match(/^- 참석자\(입력값\): .*$/m) || ["(none)"])[0]}`,
   ].join("\n");
   process.stdout.write(JSON.stringify({
     type: "result", is_error: false, result, total_cost_usd: 0, duration_ms: 1,

@@ -9,6 +9,7 @@ const { createStreamParser } = require("./lib/ndjson");
 const { evaluatePart, convertPcmToWav, wavFrameCount, BYTES_PER_SAMPLE } = require("./lib/capture");
 const { summarizeMeeting, resolveClaudeBin } = require("./lib/claude-summary");
 const { notify } = require("./lib/notify");
+const people = require("./lib/people");
 
 // ─── 설정 ───────────────────────────────────────────
 const PORT = Number(process.env.PORT) || 3456;
@@ -80,11 +81,14 @@ const MODE_PROMPTS = {
     "개인 메모를 녹음합니다. 일상 대화, 아이디어 정리, 독서 메모, 일기, 감상, 계획, 할 일 목록.",
 };
 
-function buildWhisperPrompt(mode, topic) {
+// 참석자 이름은 맨 끝에 붙인다. whisper 는 프롬프트가 길면 앞쪽을 버린다.
+function buildWhisperPrompt(mode, topic, participants = []) {
   let prompt = MODE_PROMPTS[mode] || MODE_PROMPTS.company;
   if (topic && topic.trim().length > 0) {
     prompt += ` 오늘 주제: ${topic.trim()}.`;
   }
+  const terms = people.participantTerms(participants, people.loadPeopleSafe());
+  if (terms.length) prompt += ` 참석자: ${terms.join(", ")}.`;
   return prompt;
 }
 
@@ -961,14 +965,15 @@ app.post("/api/start", async (req, res) => {
 
   const mode = req.body.mode || "company";
   const topic = req.body.topic || "";
-  currentPrompt = buildWhisperPrompt(mode, topic);
+  const participants = people.cleanParticipants(req.body.participants);
+  currentPrompt = buildWhisperPrompt(mode, topic, participants);
   currentMeta = {
-    mode, topic, prompt: currentPrompt, startedAt: kstISO(),
+    mode, topic, participants, prompt: currentPrompt, startedAt: kstISO(),
     // 사용 모드와 파라미터를 기록한다 (PLAN.md 결정 20)
     stream: { mode: "sliding", step_ms: 3000, length_ms: 8000, keep_ms: 200, vad_thold: 0.6 },
   };
 
-  console.log(`[System] 모드: ${mode}, 주제: "${topic}" / work: ${sessionWorkDir}`);
+  console.log(`[System] 모드: ${mode}, 주제: "${topic}", 참석자: ${participants.length}명 / work: ${sessionWorkDir}`);
   fs.writeFileSync(path.join(currentMeetingDir, "meta.json"), JSON.stringify(currentMeta, null, 2), "utf-8");
 
   // **readiness 를 기다린 뒤에 녹음 시작으로 표시한다.**
@@ -1359,6 +1364,7 @@ app.get("/api/meetings", (req, res) => {
         const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
         item.mode = meta.mode;
         item.topic = meta.topic;
+        item.participants = people.cleanParticipants(meta.participants);
       } catch {}
     }
     return item;
@@ -1401,6 +1407,88 @@ app.get("/api/meetings/:id", (req, res) => {
   // 엉뚱한 폴더에 기록된다. 조회 대상과 활성 세션을 분리한다.
 
   res.json(result);
+});
+
+// ─── API: 사람 명부 ─────────────────────────────────
+// 요청마다 people.json 을 다시 읽는다 — 파일을 고친 뒤 서버를 재시작할 필요가 없다.
+// 참석 횟수는 회의 폴더의 meta.json 에서 그때그때 센다 (추천 순서용, 따로 저장하지 않는다).
+app.get("/api/people", (req, res) => {
+  let list;
+  try {
+    list = people.loadPeople();
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+  const { counts, lastParticipants } = people.participationStats(MEETINGS_DIR);
+  res.json({
+    people: list.map((p) => {
+      const c = counts.get(p.name.toLowerCase());
+      return { ...p, count: c ? c.count : 0, lastMeeting: c ? c.last : null };
+    }),
+    lastParticipants,
+  });
+});
+
+// 명부에 없는 이름을 자동완성에서 "새로 등록"할 때. 이미 있으면 그 사람을 돌려준다.
+app.post("/api/people", (req, res) => {
+  const name = req.body && req.body.name;
+  if (!name || !String(name).trim()) return res.status(400).json({ error: "이름이 비어 있습니다" });
+  try {
+    const r = people.addPerson({ name });
+    if (r.created) console.log(`[System] 명부에 추가: ${r.person.name}`);
+    res.status(r.created ? 201 : 200).json(r);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── API: 회의 참석자 수정 ──────────────────────────
+// 녹음 중에도(늦게 들어온 사람), 끝난 뒤에도(깜빡한 경우) 고칠 수 있다.
+// 이미 만든 summary.md 는 다시 만들지 않는다 — node summarize.js <폴더> --force.
+const MEETING_ID = /^[0-9A-Za-z_-]+$/;
+function meetingDirFor(id) {
+  if (!MEETING_ID.test(id || "")) return null;   // ".." 같은 경로 이탈을 막는다
+  const dir = path.join(MEETINGS_DIR, id);
+  try { return fs.statSync(dir).isDirectory() ? dir : null; } catch { return null; }
+}
+
+// 정밀 STT 프롬프트는 stop 에서 캡처된다. 그 전까지만 참석자 이름을 프롬프트에 반영한다.
+const PROMPT_EDITABLE = new Set([S.PREPARING, S.RECORDING, S.PAUSING, S.PAUSED]);
+
+app.put("/api/meetings/:id/participants", (req, res) => {
+  const dir = meetingDirFor(req.params.id);
+  if (!dir) return res.status(404).json({ error: "회의를 찾을 수 없습니다" });
+  if (!Array.isArray(req.body && req.body.participants)) {
+    return res.status(400).json({ error: "participants 배열이 필요합니다" });
+  }
+  const participants = people.cleanParticipants(req.body.participants);
+
+  const metaPath = path.join(dir, "meta.json");
+  let meta = {};
+  if (fs.existsSync(metaPath)) {
+    try {
+      meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+    } catch (err) {
+      return res.status(500).json({ error: `meta.json 을 읽을 수 없습니다: ${err.message}` });
+    }
+  }
+  meta.participants = participants;
+
+  const isActive = currentMeetingDir && path.resolve(currentMeetingDir) === path.resolve(dir);
+  if (isActive && currentMeta) {
+    currentMeta.participants = participants;
+    if (PROMPT_EDITABLE.has(sessionState)) {
+      currentPrompt = buildWhisperPrompt(currentMeta.mode, currentMeta.topic, participants);
+      currentMeta.prompt = currentPrompt;
+      meta.prompt = currentPrompt;
+    }
+  }
+
+  // 회의록 자동 생성이 같은 파일을 읽을 수 있다. 반쯤 쓴 파일을 보이지 않게 rename 한다.
+  const tmp = `${metaPath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), "utf-8");
+  fs.renameSync(tmp, metaPath);
+  res.json({ ok: true, participants, hasSummary: fs.existsSync(path.join(dir, "summary.md")) });
 });
 
 // ─── API: 요약 파일 다운로드 ────────────────────────

@@ -79,6 +79,7 @@ async function startServer(env = {}) {
       STREAM_MODEL_PATH: modelStub,
       CLI_MODEL_PATH: modelStub,
       MEETINGS_DIR: path.join(tmp, "meetings"),
+      PEOPLE_FILE: path.join(tmp, "people.json"),               // 저장소의 실제 명부를 건드리지 않는다
       FAKE_SAMPLES: "16000",
       ...env,
     },
@@ -514,6 +515,103 @@ async function t(name, envOrFn, maybeFn) {
       assert.ok(lost >= 16000 * 3, `유실 샘플 ${lost} (3초 이상이어야 한다)`);
       assert.ok((p0.warnings || []).some((w) => w.includes("신호 유실")), JSON.stringify(p0.warnings));
     });
+
+  console.log("\n[통합] 참석자 · 사람 명부");
+
+  const readMeta = (dir) => JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf-8"));
+
+  await t("참석자가 meta.json·정밀 STT 프롬프트·회의록 프롬프트에 들어가고 녹음 중 수정도 반영된다",
+    { FAKE_CLI_ECHO_PROMPT: "1" }, async (srv) => {
+      fs.writeFileSync(path.join(srv.tmp, "people.json"), JSON.stringify({
+        people: [{ name: "Jim", aliases: ["김지민"] }, { name: "Alice" }],
+      }));
+      let r = await req("/api/start", "POST", { mode: "company", topic: "t", participants: ["Jim", " jim ", ""] });
+      assert.strictEqual(r.status, 200, r.raw);
+      const dir = r.body.meetingDir;
+      const id = path.basename(dir);
+      let meta = readMeta(dir);
+      assert.deepStrictEqual(meta.participants, ["Jim"]);
+      assert.ok(meta.prompt.endsWith("참석자: Jim, 김지민."), meta.prompt);
+
+      // 늦게 들어온 사람
+      r = await req(`/api/meetings/${id}/participants`, "PUT", { participants: ["Jim", "Alice"] });
+      assert.strictEqual(r.status, 200, r.raw);
+      meta = readMeta(dir);
+      assert.deepStrictEqual(meta.participants, ["Jim", "Alice"]);
+      assert.ok(meta.prompt.endsWith("참석자: Jim, 김지민, Alice."), meta.prompt);
+      assert.strictEqual(meta.topic, "t", "다른 필드가 보존돼야 한다");
+
+      r = await req("/api/stop");
+      assert.strictEqual(r.status, 200, r.raw);
+      await waitState("idle");
+      const precise = fs.readFileSync(path.join(dir, "precise.txt"), "utf-8");
+      assert.ok(precise.includes("참석자: Jim, 김지민, Alice."), `정밀 STT 프롬프트에 반영되지 않았다: ${precise}`);
+
+      // 회의록 자동 생성(fake claude)이 받은 프롬프트의 참석자 줄
+      const summaryPath = path.join(dir, "summary.md");
+      for (let i = 0; i < 60 && !fs.existsSync(summaryPath); i++) await sleep(150);
+      const summary = fs.readFileSync(summaryPath, "utf-8");
+      assert.ok(summary.includes("- 참석자(입력값): Jim (별칭: 김지민), Alice"), summary);
+
+      const list = await req("/api/meetings", "GET");
+      assert.deepStrictEqual(list.body.find((m) => m.id === id).participants, ["Jim", "Alice"]);
+
+      // 끝난 회의를 고쳐도, 이미 쓰인 STT 프롬프트 기록은 바꾸지 않는다
+      r = await req(`/api/meetings/${id}/participants`, "PUT", { participants: ["Alice"] });
+      assert.strictEqual(r.status, 200, r.raw);
+      assert.strictEqual(r.body.hasSummary, true);
+      meta = readMeta(dir);
+      assert.deepStrictEqual(meta.participants, ["Alice"]);
+      assert.ok(meta.prompt.endsWith("참석자: Jim, 김지민, Alice."), meta.prompt);
+    });
+
+  await t("참석자 수정 API 는 잘못된 회의 id·형식을 거부한다", async (srv) => {
+    const mdir = path.join(srv.tmp, "meetings", "20260101_000000");
+    fs.mkdirSync(mdir, { recursive: true });
+    fs.writeFileSync(path.join(mdir, "meta.json"), JSON.stringify({ mode: "company", topic: "keep" }));
+
+    let r = await req("/api/meetings/..%2F..%2Fetc/participants", "PUT", { participants: [] });
+    assert.strictEqual(r.status, 404, r.raw);
+    r = await req("/api/meetings/20990101_000000/participants", "PUT", { participants: [] });
+    assert.strictEqual(r.status, 404, r.raw);
+    r = await req("/api/meetings/20260101_000000/participants", "PUT", { participants: "Jim" });
+    assert.strictEqual(r.status, 400, r.raw);
+
+    r = await req("/api/meetings/20260101_000000/participants", "PUT", { participants: ["Jim"] });
+    assert.strictEqual(r.status, 200, r.raw);
+    assert.deepStrictEqual(readMeta(mdir), { mode: "company", topic: "keep", participants: ["Jim"] });
+    assert.ok(!fs.existsSync(path.join(mdir, "meta.json.tmp")), "임시 파일이 남았다");
+  });
+
+  await t("명부 API: 조회·등록·참석 횟수·깨진 파일", async (srv) => {
+    const file = path.join(srv.tmp, "people.json");
+    let r = await req("/api/people", "GET");
+    assert.strictEqual(r.status, 200, r.raw);
+    assert.deepStrictEqual(r.body, { people: [], lastParticipants: [] });
+
+    r = await req("/api/people", "POST", { name: " Jim " });
+    assert.strictEqual(r.status, 201, r.raw);
+    r = await req("/api/people", "POST", { name: "jim" });
+    assert.strictEqual(r.status, 200, r.raw);
+    assert.strictEqual(r.body.created, false);
+    r = await req("/api/people", "POST", { name: "  " });
+    assert.strictEqual(r.status, 400, r.raw);
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, "utf-8")), { people: [{ name: "Jim" }] });
+
+    const md = path.join(srv.tmp, "meetings");
+    for (const [id, names] of [["20261001_100000", ["Jim", "손님"]], ["20261002_100000", ["Jim"]]]) {
+      fs.mkdirSync(path.join(md, id), { recursive: true });
+      fs.writeFileSync(path.join(md, id, "meta.json"), JSON.stringify({ participants: names }));
+    }
+    r = await req("/api/people", "GET");
+    assert.deepStrictEqual(r.body.people, [{ name: "Jim", aliases: [], count: 2, lastMeeting: "20261002_100000" }]);
+    assert.deepStrictEqual(r.body.lastParticipants, ["Jim"]);
+
+    fs.writeFileSync(file, "{ broken");
+    r = await req("/api/people", "GET");
+    assert.strictEqual(r.status, 500);
+    assert.ok(/형식 오류/.test(r.body.error), r.raw);
+  });
 
   const leftover = countFakeChildren();
   console.log(`\n테스트 종료 후 남은 fake 자식: ${leftover}`);
