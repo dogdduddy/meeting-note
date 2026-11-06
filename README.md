@@ -8,6 +8,11 @@
 - 회의마다 참석자를 기록한다(사람 명부 `people.json` 자동완성).
 - **회사 모드 / 개인 모드:** 개인 모드 회의는 서버 주인만 녹음하고 열람한다.
 
+| 상황 | 볼 곳 |
+|---|---|
+| 처음 설치해서 써 보려는 경우 | [2장 처음 설치하기](#2-처음-설치하기) → [4장 테스트](#4-테스트-순서). 동료도 접속하게 하려면 [3장 Cloudflare](#3-cloudflare--바깥에서-접속하기) |
+| 이미 쓰던 환경(회의 기록·명부)을 다른 맥으로 옮기는 경우 | [7장 다른 맥으로 옮기기](#7-쓰던-환경을-다른-맥으로-옮기기) |
+
 ---
 
 ## 1. 어떻게 돌아가나
@@ -61,27 +66,35 @@ git 에 **들어가지 않는 것**: `models/`(whisper 모델), `meetings/`(녹�
 
 ---
 
-## 2. 서버 맥 설치 (처음 한 번)
+## 2. 처음 설치하기
 
-**조건:** Apple Silicon 맥, macOS 15 이상, 관리자 계정. 아래는 터미널 기준이다.
+이 저장소를 처음 받아 쓰는 경우다. 아래 순서대로 하면 회의 기록이 하나도 없는 새 서버가 된다.
+쓰던 환경을 옮기는 경우는 [7장](#7-쓰던-환경을-다른-맥으로-옮기기)을 본다.
 
-### 2-1. 필요한 프로그램
+**조건:** macOS 맥, 관리자 계정. Apple Silicon(M1 이상) + macOS 15 이상이면 whisper 를 빌드할 필요가 없다. 명령은 모두 터미널에서 실행한다.
 
-[Homebrew](https://brew.sh) 가 없으면 먼저 설치한다.
+### 2-1. 기본 프로그램
+
+[Homebrew](https://brew.sh) 가 없으면 먼저 설치한다. 설치 중에 Xcode Command Line Tools 도 함께 설치된다.
 
 ```bash
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 ```
 
+설치가 끝나면 화면 마지막 `Next steps` 에 나오는 명령들(`… brew shellenv …` 가 들어간 줄)을 그대로 복사해 실행한다. 그래야 새 터미널에서도 `brew` 명령이 잡힌다.
+
 ```bash
 brew install git node ffmpeg sdl2 cloudflared
 ```
 
-- `ffmpeg` — 녹음을 WAV 로 바꾸고 합친다.
-- `sdl2` — `whisper-stream` 이 마이크를 쓰지 않아도 이 라이브러리에 링크돼 있어서, 없으면 실행 자체가 안 된다.
-- `cloudflared` — 바깥 접속용 터널.
+| 프로그램 | 쓰임 |
+|---|---|
+| `node` | 서버 |
+| `ffmpeg` | 녹음을 WAV 로 바꾸고 합친다 |
+| `sdl2` | `whisper-stream` 이 링크한 라이브러리. 마이크를 쓰지 않아도 없으면 실행되지 않는다 |
+| `cloudflared` | 바깥 접속용 터널 (3장) |
 
-### 2-2. 내려받기
+### 2-2. 저장소 받기
 
 **Google Drive·iCloud 폴더 밖**에 둔다. 동기화 폴더에서는 실행 권한이 빠지거나 녹음 쓰기가 느려진 적이 있다.
 
@@ -93,7 +106,63 @@ git clone https://github.com/dogdduddy/meeting-note.git ~/meeting-app
 cd ~/meeting-app && npm ci
 ```
 
-### 2-3. whisper 모델 (약 1GB)
+### 2-3. whisper 설치
+
+whisper 는 **프로그램**(`whisper-stream`, `whisper-cli`)과 **모델 파일** 두 가지가 필요하다. 이 단계는 프로그램, 다음 단계(2-4)는 모델이다.
+
+이 앱은 공식 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 의 `whisper-stream` 에 기능을 더한 패치판을 쓴다(`--json`: 샘플 단위 시간이 붙은 출력, `--pcm-stdin`: 서버가 넘겨 주는 오디오 입력). 그래서 Homebrew 의 `whisper-cpp` 는 쓸 수 없다.
+
+#### 방법 A — 저장소에 들어 있는 프로그램 (Apple Silicon + macOS 15 이상)
+
+`build/bin/` 에 빌드해 둔 프로그램이 있다. 돌아가는지만 확인한다.
+
+```bash
+cd ~/meeting-app && ./build/bin/whisper-cli --help > /dev/null && ./build/bin/whisper-stream --help 2>&1 | grep pcm-stdin
+```
+
+`--pcm-stdin … read f32le mono 16kHz PCM from stdin` 줄이 나오면 끝이다. 아래처럼 실패하면 방법 B 로 간다.
+
+| 메시지 | 뜻 |
+|---|---|
+| `Library not loaded: …libSDL2…` | `brew install sdl2` 를 하고 다시 확인 (방법 B 불필요) |
+| `Bad CPU type in executable` | Intel 맥 → 방법 B |
+| `… built for macOS 15.0 …` / `Symbol not found` | macOS 14 이하 → 방법 B |
+
+#### 방법 B — 직접 빌드 (Intel 맥, macOS 14 이하, 또는 방법 A 가 안 될 때)
+
+패치를 만든 시점의 whisper.cpp(커밋 `95ea8f9b`, v1.8.4 이후)에 패치를 적용해 빌드한다. M3 Pro 기준 빌드 20초 정도.
+
+```bash
+brew install cmake
+```
+
+```bash
+git clone --filter=blob:none https://github.com/ggml-org/whisper.cpp.git ~/whisper.cpp && cd ~/whisper.cpp && git checkout 95ea8f9b
+```
+
+```bash
+cd ~/whisper.cpp && cp ~/meeting-app/patches/audio-stdin.h examples/stream/audio-stdin.h && patch -p1 < ~/meeting-app/patches/whisper-stream-json-pcmstdin.patch
+```
+
+```bash
+cd ~/whisper.cpp && cmake -B build -DCMAKE_BUILD_TYPE=Release -DWHISPER_SDL2=ON -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DBUILD_SHARED_LIBS=OFF && cmake --build build -j --target whisper-stream whisper-cli
+```
+
+만든 프로그램을 앱 폴더에 넣는다. 두 번째 줄은 git 이 이 두 파일의 변경을 무시하게 해서, 나중에 `git pull` 로 업데이트할 때 걸리지 않게 한다.
+
+```bash
+cp ~/whisper.cpp/build/bin/whisper-stream ~/whisper.cpp/build/bin/whisper-cli ~/meeting-app/build/bin/
+```
+
+```bash
+cd ~/meeting-app && git update-index --skip-worktree build/bin/whisper-stream build/bin/whisper-cli
+```
+
+방법 A 의 확인 명령을 다시 실행해 `--pcm-stdin` 줄이 나오는지 본다. 패치 내용과 장애 시험 방법은 [patches/README.md](patches/README.md).
+
+### 2-4. whisper 모델 내려받기 (약 1GB)
+
+Hugging Face 의 whisper.cpp 공식 모델 저장소에서 받는다.
 
 ```bash
 mkdir -p ~/meeting-app/models && cd ~/meeting-app/models && curl -L -o ggml-small.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin && curl -L -o ggml-large-v3-turbo-q5_0.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
@@ -104,7 +173,7 @@ mkdir -p ~/meeting-app/models && cd ~/meeting-app/models && curl -L -o ggml-smal
 | `ggml-small.bin` | 465MB | 실시간 자막 |
 | `ggml-large-v3-turbo-q5_0.bin` | 547MB | 종료 후 정밀 전사 |
 
-### 2-4. 사람 명부
+### 2-5. 사람 명부
 
 ```bash
 cd ~/meeting-app && cp people.example.json people.json
@@ -112,7 +181,7 @@ cd ~/meeting-app && cp people.example.json people.json
 
 `people.json` 에 동료 이름과 별칭을 적는다. 서버가 요청마다 다시 읽으므로 고친 뒤 재시작할 필요가 없다.
 
-### 2-5. 회의록 — Claude 개인 구독 연결
+### 2-6. 회의록 — Claude 개인 구독 연결
 
 회의록은 API 키가 아니라 **이 맥에 로그인한 Claude Code 구독**(Pro/Max)으로 만든다.
 
@@ -144,7 +213,7 @@ cd ~/meeting-app && cp people.example.json people.json
 - 동료가 녹음한 회의도 이 계정으로 회의록을 만든다. 사용량은 구독 한도에서 빠진다.
 - 회의록을 끄려면 `CLAUDE_SUMMARY=off`.
 
-### 2-6. 실행 확인
+### 2-7. 실행 확인
 
 ```bash
 cd ~/meeting-app && npm test
@@ -160,7 +229,7 @@ cd ~/meeting-app && npm start
 서버 맥의 Chrome 에서 `http://localhost:3456` 을 열고 녹음 시작 → 마이크 허용 → 30초쯤 말하기 → 종료.
 정밀 전사가 끝나고 회의록 탭에 내용이 채워지면 성공이다. 확인했으면 `Ctrl+C` 로 끈다.
 
-### 2-7. 상시 실행
+### 2-8. 상시 실행 (서버 맥으로 쓸 때)
 
 **잠자기 끄기** — 전원 연결 상태에서 잠들지 않게 한다. 노트북 덮개는 열어 둔다(외부 모니터 없이 닫으면 잠든다).
 
@@ -313,10 +382,11 @@ cd ~/meeting-app && git pull && npm ci && launchctl kickstart -k gui/$(id -u)/co
 ```
 
 녹음이나 후처리 중이 아닐 때 한다(재시작하면 진행 중인 회의가 끊긴다).
+2-3 방법 B 로 직접 빌드했다면, 업데이트로 `patches/` 가 바뀐 경우에만 방법 B 를 다시 한다.
 
 ---
 
-## 6. 백업과 다른 맥으로 옮기기
+## 6. 백업
 
 ### 무엇을 챙기나
 
@@ -325,11 +395,11 @@ cd ~/meeting-app && git pull && npm ci && launchctl kickstart -k gui/$(id -u)/co
 | 녹음·전사·회의록 | `~/meeting-app/meetings/` | ✗ | **반드시 백업.** 1시간 회의에 약 230MB |
 | 사람 명부 | `~/meeting-app/people.json` | ✗ | **반드시 백업** |
 | 서버 설정 (환경변수) | `~/Library/LaunchAgents/com.meeting-app.server.plist` | ✗ | AUD 태그 등. 대시보드에서 다시 볼 수 있다 |
-| whisper 모델 | `~/meeting-app/models/` | ✗ | 다시 내려받으면 된다 (2-3) |
-| Claude 로그인 | 키체인 | ✗ | 맥마다 다시 로그인 (2-5) |
+| whisper 모델 | `~/meeting-app/models/` | ✗ | 다시 내려받을 수 있다 (2-4) |
+| Claude 로그인 | 키체인 | ✗ | 맥마다 다시 로그인 (2-6) |
 | 터널 | Cloudflare 대시보드 | — | 토큰은 대시보드에서 다시 받는다 |
 
-### 백업
+### 백업 만들기
 
 녹음 중이 아닐 때, 날짜를 붙인 묶음 파일 하나로 만든다(오디오는 압축이 거의 안 되므로 tar 만 쓴다):
 
@@ -351,51 +421,98 @@ rsync -a ~/meeting-app/meetings ~/meeting-app/people.json "/Volumes/<외장디�
 tar -xf ~/Desktop/meeting-backup-YYYYMMDD.tar -C ~/meeting-app
 ```
 
-### 다른 맥으로 서버 옮기기
+---
 
-1. 새 맥에 **2장 설치**를 2-6 까지 한다 (Claude 로그인 포함).
-2. 옛 서버를 끈다. 녹음·후처리 중이 아닌지 먼저 화면에서 확인한다.
+## 7. 쓰던 환경을 다른 맥으로 옮기기
 
-   ```bash
-   launchctl bootout gui/$(id -u)/com.meeting-app.server
-   ```
+이미 이 앱을 쓰고 있고, 회의 기록·사람 명부·모델을 그대로 새 맥으로 가져가는 경우다.
+새 맥에는 **프로그램만 새로 설치**하고, 데이터는 옛 맥에서 복사한다.
 
-3. 데이터를 옮긴다. 묶음 파일을 외장 디스크·AirDrop 으로 옮겨 복원하거나, 새 맥에서 원격 로그인(시스템 설정 → 일반 → 공유)을 켜고 옛 맥에서 바로 보낸다:
+| | 새로 설치 | 옛 맥에서 복사 |
+|---|---|---|
+| Homebrew 프로그램, 저장소, whisper 프로그램 | ✓ (2-1 ~ 2-3) | |
+| whisper 모델 | | ✓ (1GB 를 다시 받지 않아도 된다) |
+| 회의 기록 `meetings/`, 사람 명부 `people.json` | | ✓ |
+| Claude 로그인 | ✓ (2-6) | |
+| 서버 설정 plist | | ✓ (또는 2-8 로 새로 만들고 값만 옮긴다) |
+| Cloudflare 터널 | 같은 토큰으로 새 맥에 설치 | |
 
-   ```bash
-   rsync -ah --progress ~/meeting-app/meetings ~/meeting-app/people.json <새맥사용자>@<새맥이름>.local:~/meeting-app/
-   ```
+**1. 새 맥 — 프로그램 설치.** 2-1(기본 프로그램), 2-2(저장소 받기), 2-3(whisper 설치)까지 한다. 2-4 모델과 2-5 명부는 건너뛴다.
 
-4. 옛 맥의 `~/Library/LaunchAgents/com.meeting-app.server.plist` 를 새 맥 같은 위치로 복사한다. 사용자 이름이 다르면 안의 경로를 고친다(또는 2-7 의 명령으로 새로 만들고 값만 옮긴다). 그다음 새 맥에서 `launchctl bootstrap …` 으로 켠다.
-5. 터널을 새 맥으로 옮긴다. 새 맥에서 대시보드의 같은 터널 토큰으로 설치하고, 옛 맥에서는 지운다. 주소는 그대로 유지된다.
+**2. 옛 맥 — 서버 끄기.** 화면에서 녹음·후처리·회의록 작성 중이 아닌지 먼저 본다.
+LaunchAgent 로 돌리고 있었다면:
 
-   ```bash
-   sudo cloudflared service install <같은 터널 토큰>
-   ```
+```bash
+launchctl bootout gui/$(id -u)/com.meeting-app.server
+```
 
-   ```bash
-   sudo cloudflared service uninstall
-   ```
+맥 앱(회의록.app)으로 돌리고 있었다면 ⌘Q, 터미널의 `npm start` 였다면 `Ctrl+C`.
 
-6. **4장 테스트** 2·4번으로 확인한다. 회의 목록에 옛 회의가 보여야 한다.
+**3. 데이터 옮기기.** 아래 명령은 옛 맥의 프로젝트가 `~/meeting-app` 에 있다고 가정한다. 다른 곳(예: Google Drive 폴더)에 있으면 `cd` 할 경로만 바꾼다.
+`models/` 안에 다른 곳을 가리키는 링크(심볼릭 링크)가 있어도 실제 파일이 복사되도록 `-L`/`-h` 옵션을 쓴다.
 
-두 맥에서 서버를 동시에 켜서 같은 `meetings/` 를 쓰지 않는다.
+*방법 1 — 같은 네트워크에서 바로 보내기.* 새 맥에서 시스템 설정 → 일반 → 공유 → **원격 로그인**을 켜고, 그 화면에 나오는 `ssh 사용자@이름.local` 의 사용자와 이름을 확인한다. 그다음 옛 맥에서:
+
+```bash
+cd ~/meeting-app && rsync -ahL --progress meetings people.json models <새맥사용자>@<새맥이름>.local:~/meeting-app/
+```
+
+*방법 2 — 외장 디스크·AirDrop.* 옛 맥에서 묶음 파일을 만들어 옮긴다:
+
+```bash
+cd ~/meeting-app && tar -chf ~/Desktop/meeting-move.tar meetings people.json models
+```
+
+새 맥에서 푼다:
+
+```bash
+tar -xf ~/Desktop/meeting-move.tar -C ~/meeting-app
+```
+
+**4. 새 맥 — Claude 로그인.** 2-6 을 한다.
+
+**5. 새 맥 — 실행 확인.** 2-7 을 한다. 회의 목록에 옛 회의들이 보여야 한다.
+
+**6. 새 맥 — 상시 실행 (서버 맥으로 쓸 때).** 옛 맥의 `~/Library/LaunchAgents/com.meeting-app.server.plist` 를 새 맥 같은 위치로 복사한다. 사용자 이름이나 프로젝트 위치가 다르면 안의 경로를 고친다(또는 2-8 의 명령으로 새로 만들고 `OWNER_EMAIL`·`CF_ACCESS_*` 값만 옮긴다). 그다음 켠다:
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.meeting-app.server.plist
+```
+
+잠자기 끄기도 2-8 대로 한다.
+
+**7. Cloudflare 터널 옮기기 (3-2 를 해 둔 경우).** 새 맥에서 대시보드의 **같은 터널** 토큰으로 설치하고, 옛 맥에서는 지운다. 주소와 Access 설정은 그대로 유지된다.
+
+```bash
+sudo cloudflared service install <같은 터널 토큰>
+```
+
+옛 맥에서:
+
+```bash
+sudo cloudflared service uninstall
+```
+
+**8. 확인.** 4장 테스트 2·4번(서버 맥에서 녹음, 동료 맥에서 접속)을 한다.
+
+**9. 옛 맥 정리.** 새 맥에서 녹음과 회의록이 잘 되는 것을 확인한 뒤 옛 맥의 서버가 다시 뜨지 않게 한다(plist 삭제, 맥 앱 삭제). 데이터는 백업으로 한동안 남겨 둔다.
+두 맥에서 서버를 동시에 켜서 같은 회의 기록을 나눠 쓰지 않는다 — 회의가 두 곳으로 갈라진다.
 
 ---
 
-## 7. 문제 해결
+## 8. 문제 해결
 
 | 증상 | 원인 · 해결 |
 |---|---|
 | `Library not loaded: …libSDL2…` | `brew install sdl2` |
 | 배너에 `whisper-cli ❌` / 권한 오류 | 저장소가 동기화 폴더에 있거나 실행 비트가 빠짐 → `chmod +x ~/meeting-app/build/bin/*` (서버도 시작할 때 복구를 시도한다) |
-| 배너에 `Model ❌` | 2-3 모델 파일 이름·위치 확인 |
+| 배너에 `Model ❌` | 2-4 모델 파일 이름·위치 확인 |
 | "마이크를 열 수 없습니다" | `https` 주소나 `localhost` 로 열었는지, 브라우저 주소창의 마이크 권한 확인 |
 | 회의록이 안 생긴다 | 서버 맥 터미널에서 `claude` 를 실행해 로그인 상태 확인, `ANTHROPIC_API_KEY` 가 없는지 확인, 로그의 `Claude 회의록` 줄 확인. 화면의 "회의록 다시 만들기" 로 다시 시도 |
 | 동료가 이메일 코드를 받지 못하거나 Cloudflare 차단 화면이 뜬다 | Access 정책(3-2 의 4번)에 그 이메일이 있는지 |
 | 로그인은 됐는데 "접속 권한이 없습니다"(401) | 서버의 `CF_ACCESS_AUD`·`CF_ACCESS_TEAM_DOMAIN` 이 대시보드 값과 같은지 |
 | 실시간 자막만 안 나온다 | 녹음은 계속된다. 종료 후 정밀 전사로 채워진다. 로그의 `whisper-stream` 줄 확인 |
-| 다른 맥에서 바이너리가 안 돈다 | Intel 맥이나 macOS 14 이하. `patches/README.md` 대로 whisper.cpp 를 그 맥에서 다시 빌드 |
+| `whisper-stream` / `whisper-cli` 가 실행되지 않는다 | 2-3 방법 A 의 확인 명령과 메시지 표를 본다. Intel 맥이나 macOS 14 이하면 방법 B 로 빌드 |
 
 ---
 
