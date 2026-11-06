@@ -45,39 +45,8 @@
 
 서버는 `Cf-Access-Authenticated-User-Email` 헤더를 믿지 않고, Cloudflare 가 서명한 JWT(`Cf-Access-Jwt-Assertion` 헤더 또는 `CF_Authorization` 쿠키)만 검증한다.
 
-## 1단계 — 내 맥에서 빠른 터널로 시험
+## 설치 · Cloudflare 설정 · 테스트
 
-```bash
-brew install cloudflared
-```
-
-서버를 띄운 상태에서:
-
-```bash
-cloudflared tunnel --url http://localhost:3456
-```
-
-출력에 나오는 `https://….trycloudflare.com` 주소를 휴대폰이나 동료 맥에서 연다. 게스트로 들어가 회사 모드만 보인다.
-주소는 켤 때마다 바뀌고, 주소를 아는 사람은 누구나 들어올 수 있으니 **시험하는 동안만** 켠다.
-(빠른 터널의 WebSocket 지원은 공식 문서로 확인하지 못했다 — 실시간 자막이 안 오면 이름 있는 터널로 넘어간다.)
-
-## 2단계 — 남는 맥북(서버 맥)으로 옮기기
-
-- 조건: Apple Silicon, macOS 15 이상 (저장소의 `build/bin` 바이너리가 arm64 · minos 15.0)
-- `brew install node ffmpeg sdl2 cloudflared` — whisper-stream 은 마이크를 안 써도 SDL2 라이브러리에 링크돼 있어 없으면 실행되지 않는다
-- claude CLI 설치 후 회의록용 계정으로 로그인
-- **Google Drive 밖에** `git clone` 후 `npm install` — Drive 동기화가 실행 비트를 떨어뜨린 적이 있다
-- `models/` 는 git 에 없다 → 따로 복사
-- 잠자기 끄기, 서버·cloudflared 가 로그인 시 자동 실행되도록 설정
-- 서버는 서버 맥에서만 띄운다 (두 맥이 같은 `meetings/` 를 쓰면 충돌한다)
-
-## 3단계 — 고정 주소와 로그인 (도메인 필요)
-
-1. 도메인을 Cloudflare 에 연결한다.
-2. Zero Trust 대시보드 → Networks → Tunnels 에서 터널을 만들고, 서버 맥에 안내된 설치 명령을 실행한다.
-   Public hostname 을 `meeting.<도메인>` → `http://localhost:3456` 으로 연결한다.
-3. Access → Applications → Self-hosted 로 같은 주소를 등록한다. 정책은 동료 이메일 허용, 로그인은 One-time PIN.
-4. 서버 환경변수: `OWNER_EMAIL=<내 이메일>`, `CF_ACCESS_TEAM_DOMAIN=<팀>.cloudflareaccess.com`, `CF_ACCESS_AUD=<애플리케이션 AUD 태그>`
-5. 서버 기동 배너의 "원격 로그인" 줄이 Cloudflare Access 로 바뀌었는지 확인한다.
+[README](../README.md) 의 2~4장을 따른다 (서버 맥 설치, 빠른 터널 시험, 이름 있는 터널 + Access, 테스트 순서).
 
 회의 음성은 Cloudflare 를 거쳐 서버 맥으로 온다 (TLS 는 Cloudflare 에서 한 번 풀린다). 회사 보안 규정에서 허용되는지 먼저 확인한다.
