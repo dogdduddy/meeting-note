@@ -24,7 +24,7 @@ function get(path) {
     await new Promise((r) => setTimeout(r, 100));
   }
 
-  const body = JSON.stringify({ mode: "company", topic: "test" });
+  const body = JSON.stringify({ mode: "company", topic: "test", clientId: "apiprobeclient" });
   const req = http.request(
     { host: "127.0.0.1", port: PORT, path: "/api/start", method: "POST",
       headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) } },

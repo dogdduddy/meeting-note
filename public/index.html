@@ -255,6 +255,20 @@ button {
   font-size: 13px;
 }
 .warn-banner.visible { display: block; }
+.info-banner {
+  display: none; margin: 0 0 12px; padding: 10px 14px; border-radius: 8px;
+  background: rgba(59,130,246,0.1); border: 1px solid rgba(59,130,246,0.35);
+  color: #93c5fd; font-size: 13px;
+}
+.info-banner.visible { display: flex; align-items: center; gap: 12px; }
+.info-banner button {
+  margin-left: auto; padding: 6px 12px; border-radius: 6px; border: none; cursor: pointer;
+  background: var(--blue); color: white; font-size: 13px; font-weight: 600;
+}
+.header-right { display: flex; align-items: center; gap: 16px; }
+.who { font-size: 12px; color: var(--text2); }
+.mic-meter { display: inline-block; width: 60px; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; vertical-align: middle; margin-left: 8px; }
+.mic-meter > span { display: block; height: 100%; width: 0; background: var(--green); transition: width 0.1s linear; }
 
 .history-section { margin-top: 32px; }
 .history-toggle { text-align: center; }
@@ -354,12 +368,21 @@ button {
 <div class="app">
   <header>
     <h1><span class="status-dot" id="statusDot"></span>Meeting Minutes <span>AI</span></h1>
-    <div class="timer" id="timer">00:00</div>
+    <div class="header-right">
+      <span class="who" id="whoLabel"></span>
+      <div class="timer" id="timer">00:00</div>
+    </div>
   </header>
 
   <div class="error-banner" id="errorBanner"></div>
   <div class="warn-banner" id="warnBanner"></div>
   <div class="error-banner" id="micBanner"></div>
+  <!-- 다른 사람이 녹음 중일 때 / 이 브라우저가 녹음 기기인데 마이크가 닫혔을 때 -->
+  <div class="info-banner" id="busyBanner"></div>
+  <div class="info-banner" id="resumeBanner">
+    <span>이 브라우저에서 녹음 중이던 회의가 있습니다. 마이크를 다시 열어야 이어서 녹음됩니다.</span>
+    <button onclick="resumeCapture()">🎙️ 녹음 이어가기</button>
+  </div>
 
   <div class="recording-setup">
     <div class="mode-toggle">
@@ -381,7 +404,8 @@ button {
     </button>
     <button class="btn-pause" id="btnPause" onclick="pauseRecording()" disabled>⏸ 일시정지</button>
     <button class="btn-stop" id="btnStop" onclick="stopRecording()" disabled>녹음 종료</button>
-    <button class="btn-summarize" id="btnSummarize" onclick="summarize()" disabled>요약 생성</button>
+    <button class="btn-summarize" id="btnSummarize" onclick="regenerateSummary()" disabled
+      title="정밀 STT 결과로 회의록(summary.md)을 다시 만듭니다. 녹음이 끝나면 자동으로 한 번 만들어집니다.">회의록 다시 만들기</button>
   </div>
 
   <div class="meeting-info" id="meetingInfo">
@@ -421,7 +445,7 @@ button {
       <div id="recordingStatusBar" style="display:none; padding:8px 18px; border-top:1px solid var(--border); background:var(--surface2); font-size:12px; color:var(--text2); display:none;">
         <span style="display:inline-flex;align-items:center;gap:6px;">
           <span class="dot" style="width:6px;height:6px;border-radius:50%;background:var(--green);animation:pulse 1.5s ease-in-out infinite;"></span>
-          <span id="recordingFileSize">대기 중...</span>
+          <span id="recordingFileSize">대기 중...</span><span class="mic-meter" id="micMeter"><span></span></span>
         </span>
       </div>
 
@@ -436,7 +460,7 @@ button {
           </div>
           <span class="pipeline-step-arrow">→</span>
           <div class="pipeline-step" id="stepMerge">
-            <span class="step-dot"></span> Gemini 병합
+            <span class="step-dot"></span> 병합
           </div>
           <span class="pipeline-step-arrow">→</span>
           <div class="pipeline-step" id="stepDone">
@@ -452,7 +476,7 @@ button {
         <span class="count" id="summaryStatus">대기</span>
       </div>
       <div class="panel-body" id="summaryPanel">
-        <div class="empty"><div><div class="empty-icon">📋</div>녹음 종료 후 요약 생성 버튼을<br>누르면 AI가 정리합니다</div></div>
+        <div class="empty"><div><div class="empty-icon">📋</div>녹음을 종료하면 정밀 STT 뒤에<br>Claude가 회의록을 자동으로 작성합니다</div></div>
       </div>
       <div class="summary-actions" id="summaryActions" style="display:none;">
         <button onclick="copySummary()">📋 복사</button>
@@ -467,6 +491,7 @@ button {
   </div>
 </div>
 
+<script src="/capture.js"></script>
 <script>
 let ws = null, timerInterval = null, startTime = null, pausedElapsed = 0;
 let lineCount = 0, isPaused = false;
@@ -487,11 +512,141 @@ function setMode(mode) {
     : "메모 주제를 입력하세요 (예: 독서 메모, 아이디어 정리)";
 }
 
+// ─── 원격 녹음: 이 브라우저의 id ───
+// 브라우저마다 하나. 새로고침하거나 탭을 다시 열어도 같은 녹음 기기로 인식된다.
+const CLIENT_ID = (() => {
+  let id = localStorage.getItem("meetingClientId");
+  if (!id || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) {
+    id = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9_-]/g, "");
+    localStorage.setItem("meetingClientId", id);
+  }
+  return id;
+})();
+
+// 서버가 접속자마다 알려주는 값
+let session = { canControl: false, isSource: false, sessionVisible: false, meetingId: null, part: null };
+let me = { role: "guest", email: null };
+let summarizingIds = new Set();
+let summaryEnabled = true;
+let currentHasPrecise = false;   // 지금 보고 있는 회의에 정밀 STT 결과가 있는가
+let pendingResume = null;        // 새로고침 뒤 이어서 녹음할 part (마이크를 다시 열어야 한다)
+
+Capture.setSocketGetter(() => ws);
+Capture.on("trackended", () => {
+  showMicError("마이크가 끊겼습니다 (장치 분리 또는 권한 해제). 이 기기의 오디오가 더 이상 전송되지 않습니다.");
+});
+Capture.on("dropped", () => {
+  showWarning("연결이 오래 끊겨 가장 오래된 오디오 일부를 버렸습니다");
+});
+let micLabel = "마이크";
+Capture.on("device", (label) => { micLabel = label; });
+let lastPeak = 0;
+Capture.on("level", (peak) => { lastPeak = Math.max(lastPeak * 0.6, peak); });
+setInterval(() => {
+  const meter = document.querySelector("#micMeter > span");
+  if (meter) meter.style.width = `${Math.min(100, Math.round(Math.sqrt(lastPeak) * 100))}%`;
+  if (Capture.isSending()) {
+    const pending = Capture.pending();
+    document.getElementById("recordingFileSize").textContent =
+      `🎙️ ${micLabel} — 서버로 전송 중` + (pending > 20 ? ` (전송 대기 ${pending}조각)` : "");
+  }
+}, 300);
+
+// 녹음 중에 탭을 닫으면 녹음이 끊긴다. 실수로 닫지 않게 묻는다.
+window.addEventListener("beforeunload", (e) => {
+  if (Capture.isSending()) { e.preventDefault(); e.returnValue = ""; }
+});
+
+function applyStatus(data) {
+  if (typeof data.state === "string") currentServerState = data.state;
+  for (const k of ["canControl", "isSource", "sessionVisible", "meetingId", "part"]) {
+    if (k in data) session[k] = data[k];
+  }
+  // 서버에서 녹음이 멈췄는데(다른 사람이 멈춤·자동 일시정지) 이 브라우저가 아직 보내고 있으면 멈춘다
+  const st = currentServerState;
+  if (Capture.isSending() && !["recording", "pausing", "stopping", "preparing"].includes(st)) {
+    Capture.stopSending();
+  }
+  if (Capture.isOpen() && !Capture.isSending() && ["idle", "processing", "failed"].includes(st) && !controlInFlight) {
+    Capture.close();
+  }
+  if (!(session.isSource && st === "recording")) hideResumeBanner();
+  // 새로고침했거나 다른 사람이 녹음 중이어도 상태 점은 서버 상태를 따른다
+  const dot = document.getElementById("statusDot");
+  if (st === "recording") dot.className = "status-dot recording";
+  else if (st === "paused") dot.className = "status-dot paused";
+  syncButtons();
+  updateBusyBanner();
+  updateSummaryButton();
+}
+
+function updateBusyBanner() {
+  const b = document.getElementById("busyBanner");
+  const st = currentServerState;
+  const busy = !["idle"].includes(st) && !session.canControl;
+  if (busy) {
+    b.textContent = session.sessionVisible
+      ? "다른 사람이 녹음 중인 회의입니다. 자막은 볼 수 있고, 끝나면 새 녹음을 시작할 수 있습니다."
+      : "다른 사람이 녹음 중입니다. 끝나면 새 녹음을 시작할 수 있습니다.";
+    b.classList.add("visible");
+  } else {
+    b.classList.remove("visible");
+  }
+}
+
+function showResumeBanner() { document.getElementById("resumeBanner").classList.add("visible"); }
+function hideResumeBanner() { document.getElementById("resumeBanner").classList.remove("visible"); pendingResume = null; }
+
+// 새로고침·브라우저 재시작 뒤: 마이크는 사용자가 눌러야 다시 열 수 있다
+async function resumeCapture() {
+  const target = pendingResume;
+  if (!target) { hideResumeBanner(); return; }
+  try {
+    await Capture.open();
+    Capture.begin(target.part, target.nextSeq);
+    hideResumeBanner();
+    hideMicError();
+    if (!timerInterval) { startTime = Date.now(); timerInterval = setInterval(updateTimer, 1000); }
+    setUIState("recording");
+  } catch (err) {
+    showError(`마이크를 열 수 없습니다: ${err.message}`);
+  }
+}
+
 function connectWS() {
-  ws = new WebSocket(`ws://${location.host}`);
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    Capture.onSocketOpen();
+    ws.send(JSON.stringify({ type: "hello", clientId: CLIENT_ID }));
+  };
   ws.onmessage = (event) => {
+    if (typeof event.data !== "string") return;
     const data = JSON.parse(event.data);
     switch (data.type) {
+      case "audio-ack":
+        Capture.onAck(data);
+        break;
+      case "capture-resume": {
+        // 서버: 이 브라우저가 녹음 기기다. 어디서부터 이어 보낼지 알려준다.
+        const r = Capture.onResume(data);
+        if (r === "need-gesture") {
+          pendingResume = { part: data.part, nextSeq: data.nextSeq };
+          showResumeBanner();
+        }
+        break;
+      }
+      case "source":
+        if (data.state === "lost") {
+          showWarning(`녹음 기기 연결이 끊겼습니다. ${Math.round(data.graceMs / 1000)}초 안에 다시 연결되지 않으면 일시정지합니다.`);
+        } else {
+          hideWarning();
+        }
+        break;
+      case "capture-stall":
+        if (data.state === "stalled") showWarning(data.message);
+        else hideWarning();
+        break;
       case "transcript":
         handleRealtimeTranscript(data.line);
         break;
@@ -502,26 +657,34 @@ function connectWS() {
         handleMergedTranscript(data);
         break;
       case "summary":
-        showSummary(data.content);
+        // 다른 회의를 보고 있으면 패널을 덮어쓰지 않는다
+        if (!data.meetingId || data.meetingId === currentMeetingId) showSummary(data.content);
         break;
-      case "status":
-        // 상태 기계 (서버가 기준값). 아래 summarizing 처리와 **한 case 안에서** 다룬다.
-        // 예전에는 case "status" 가 두 개였고 두 번째가 도달하지 못했다.
-        if (typeof data.state === "string") {
-          currentServerState = data.state;
-          syncButtons();
-        }
-        if (typeof data.preparing === "boolean") {
-          if (data.preparing) showWarning("녹음 준비 중… 준비가 끝나야 녹음이 시작됩니다");
-          else hideWarning();
-        }
-        if (data.summarizing !== undefined) {
-          document.getElementById("summaryStatus").textContent = data.summarizing ? "생성 중..." : "완료";
+      case "summary-status":
+        if (data.summarizing) summarizingIds.add(data.meetingId);
+        else summarizingIds.delete(data.meetingId);
+        if (data.meetingId === currentMeetingId) {
           if (data.summarizing) {
+            document.getElementById("summaryStatus").textContent = "생성 중...";
             document.getElementById("summaryPanel").innerHTML =
               '<div class="empty"><div class="loading"><div class="loading-dot"></div><div class="loading-dot"></div><div class="loading-dot"></div></div><br>Claude가 회의록을 작성하고 있습니다...</div>';
             document.getElementById("summaryActions").style.display = "none";
+          } else if (data.error) {
+            document.getElementById("summaryStatus").textContent = "실패";
+            if (!currentSummaryText) {
+              document.getElementById("summaryPanel").innerHTML =
+                `<div class="empty"><div>회의록을 만들지 못했습니다<br><small>${escapeHtml(data.error)}</small><br>"회의록 다시 만들기" 로 다시 시도할 수 있습니다</div></div>`;
+            }
           }
+        }
+        updateSummaryButton();
+        break;
+      case "status":
+        // 상태 기계 (서버가 기준값)
+        applyStatus(data);
+        if (typeof data.preparing === "boolean") {
+          if (data.preparing) showWarning("녹음 준비 중…");
+          else hideWarning();
         }
         break;
       case "recording-status":
@@ -590,6 +753,11 @@ function handleMergedTranscript(data) {
   // 병합 탭 활성화 + 자동 전환
   document.getElementById("mergedTab").classList.remove("disabled");
   switchTab("merged");
+
+  // 방금 끝난 회의 — 이제 "회의록 다시 만들기" 를 쓸 수 있다
+  if (session.meetingId) currentMeetingId = session.meetingId;
+  currentHasPrecise = true;
+  updateSummaryButton();
 
   // 라인 카운트를 병합 기준으로 업데이트
   lineCount = mergedData.length;
@@ -766,7 +934,7 @@ function setUIState(state) {
       btnPause.disabled = true; btnPause.classList.remove("is-paused"); btnPause.textContent = "⏸ 일시정지";
       btnStop.disabled = true;
       // 병합 또는 정밀 또는 실시간 데이터가 있으면 요약 가능
-      btnSummarize.disabled = (mergedData.length + preciseData.length + realtimeData.length) === 0;
+      updateSummaryButton();
       statusDot.className = "status-dot ready";
       timer.className = "timer";
       topicInput.disabled = false;
@@ -777,7 +945,7 @@ function setUIState(state) {
       btnRecord.disabled = true;
       btnPause.disabled = false; btnPause.classList.remove("is-paused"); btnPause.textContent = "⏸ 일시정지";
       btnStop.disabled = false;
-      btnSummarize.disabled = true;
+      updateSummaryButton();
       statusDot.className = "status-dot recording";
       timer.className = "timer active";
       topicInput.disabled = true;
@@ -790,7 +958,7 @@ function setUIState(state) {
       btnRecord.disabled = true;
       btnPause.disabled = false; btnPause.classList.add("is-paused"); btnPause.textContent = "▶ 재개";
       btnStop.disabled = false;
-      btnSummarize.disabled = true;
+      updateSummaryButton();
       statusDot.className = "status-dot paused";
       timer.className = "timer paused";
       statusBar.style.display = "none";
@@ -798,29 +966,54 @@ function setUIState(state) {
   }
 }
 
+// 녹음 조작 요청 중에는 status 이벤트가 마이크를 닫지 않게 한다
+let controlInFlight = false;
+
+async function postJSON(url, body = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clientId: CLIENT_ID, ...body }),
+  });
+  let data = {};
+  try { data = await res.json(); } catch (_) {}
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
 async function startRecording() {
   lockControls();   // fetch 전에 즉시 잠근다
   hideMicError();   // 이전 회의의 mic 오류가 새 회의까지 남지 않게 한다
   hideError();
   hideMeetingInfo();
+  hideResumeBanner();
   // 응답 전에 status=recording 이 먼저 올 수 있다. 그 사이 수정이 이전 회의로 가지 않게 비운다.
   recordingMeetingId = "";
+  controlInFlight = true;
   try {
+    // 마이크를 먼저 연다. 권한을 거부하면 빈 회의를 만들지 않는다.
+    try {
+      await Capture.open();
+    } catch (err) {
+      throw new Error(`마이크를 열 수 없습니다: ${err.message}`);
+    }
+
     const sentParticipants = setupPicker.get();
-    const res = await fetch("/api/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    let data;
+    try {
+      data = await postJSON("/api/start", {
         mode: currentMode,
         topic: document.getElementById("topicInput").value,
         participants: sentParticipants,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error);
+      });
+    } catch (err) {
+      Capture.close();
+      throw err;
+    }
+    Capture.begin(data.part, 0);
 
-    // 준비(readiness)를 기다리는 동안 참석자를 고쳤으면 지금 반영한다
-    recordingMeetingId = data.meetingDir?.split("/").pop() || "";
+    // 응답을 기다리는 동안 참석자를 고쳤으면 지금 반영한다
+    recordingMeetingId = data.meetingId || data.meetingDir?.split("/").pop() || "";
     const nowParticipants = setupPicker.get();
     if (recordingMeetingId && nowParticipants.join("\n") !== sentParticipants.join("\n")) {
       saveParticipants(recordingMeetingId, nowParticipants)
@@ -838,11 +1031,13 @@ async function startRecording() {
 
     document.getElementById("transcriptPanel").innerHTML = "";
     document.getElementById("summaryPanel").innerHTML =
-      '<div class="empty"><div><div class="empty-icon">📋</div>녹음 종료 후 요약 생성 버튼을<br>누르면 AI가 정리합니다</div></div>';
+      '<div class="empty"><div><div class="empty-icon">📋</div>녹음을 종료하면 정밀 STT 뒤에<br>Claude가 회의록을 자동으로 작성합니다</div></div>';
     document.getElementById("summaryStatus").textContent = "대기";
     document.getElementById("summaryActions").style.display = "none";
     currentSummaryText = "";
-    currentMeetingId = data.meetingDir?.split("/").pop() || "";
+    currentMeetingId = recordingMeetingId;
+    currentHasPrecise = false;
+    updateSummaryButton();
 
     // 탭 초기화
     document.getElementById("sourceTabs").style.display = "flex";
@@ -865,57 +1060,104 @@ async function startRecording() {
     // WebSocket 이 끊겼거나 status 이벤트를 놓치면 버튼이 잠긴 채 남는다.
     showError(err.message);
     await refreshState();
+  } finally {
+    controlInFlight = false;
   }
 }
 
 async function pauseRecording() {
   hideError();
   lockControls();   // fetch 를 보내기 전에 즉시 잠근다 (더블클릭 방지)
+  controlInFlight = true;
   try {
-    if (!isPaused) {
-      const res = await fetch("/api/pause", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+    if (currentServerState === "recording") {
+      // 이 브라우저가 녹음 기기면 남은 오디오를 다 보내고, 어디까지 보냈는지 알린다
+      const sent = Capture.isSending() ? await Capture.end() : null;
+      try {
+        await postJSON("/api/pause", sent ? { part: sent.part, sentSeq: sent.lastSeq } : {});
+      } catch (err) {
+        // 멈추지 못했으면 이어서 보낸다
+        if (sent) Capture.begin(sent.part, sent.lastSeq + 1);
+        throw err;
+      }
+      if (sent) Capture.dropPart(sent.part);
       isPaused = true;
       pausedElapsed += Date.now() - startTime;
       clearInterval(timerInterval);
+      timerInterval = null;
       setUIState("paused");
     } else {
-      const res = await fetch("/api/resume", { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
+      // 재개한 브라우저가 녹음 기기가 된다. 마이크를 먼저 연다.
+      try {
+        await Capture.open();
+      } catch (err) {
+        throw new Error(`마이크를 열 수 없습니다: ${err.message}`);
+      }
+      const data = await postJSON("/api/resume");
+      Capture.begin(data.part, 0);
       isPaused = false;
       startTime = Date.now();
       timerInterval = setInterval(updateTimer, 1000);
       setUIState("recording");
     }
-  } catch (err) { showError(err.message); await refreshState(); }
+  } catch (err) {
+    showError(err.message);
+    await refreshState();
+  } finally {
+    controlInFlight = false;
+  }
 }
 
 async function stopRecording() {
   lockControls();
+  controlInFlight = true;
   try {
     clearInterval(timerInterval);
+    timerInterval = null;
     document.getElementById("recordingStatusBar").style.display = "none";
 
-    const res = await fetch("/api/stop", { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error);
+    const sent = Capture.isSending() ? await Capture.end() : null;
+    try {
+      await postJSON("/api/stop", sent ? { part: sent.part, sentSeq: sent.lastSeq } : {});
+    } catch (err) {
+      if (sent && currentServerState === "recording") Capture.begin(sent.part, sent.lastSeq + 1);
+      throw err;
+    }
+    Capture.close();
     isPaused = false;
     // 이후 처리는 WebSocket 메시지로 진행
-  } catch (err) { showError(err.message); await refreshState(); }
-}
-
-async function summarize() {
-  document.getElementById("btnSummarize").disabled = true;
-  try {
-    const res = await fetch("/api/summarize", { method: "POST" });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error);
   } catch (err) {
     showError(err.message);
-    document.getElementById("btnSummarize").disabled = false;
+    await refreshState();
+  } finally {
+    controlInFlight = false;
   }
+}
+
+// 회의록(summary.md)을 정밀 STT 결과로 다시 만든다. 결과는 summary-status / summary 로 온다.
+async function regenerateSummary() {
+  const id = currentMeetingId;
+  if (!id) return;
+  if (currentSummaryText && !confirm("지금 회의록을 새로 만든 것으로 바꿉니다. 계속할까요?")) return;
+  document.getElementById("btnSummarize").disabled = true;
+  try {
+    await postJSON(`/api/meetings/${encodeURIComponent(id)}/summary`);
+    summarizingIds.add(id);
+  } catch (err) {
+    showError(`회의록을 다시 만들 수 없습니다: ${err.message}`);
+  }
+  updateSummaryButton();
+}
+
+function updateSummaryButton() {
+  const btn = document.getElementById("btnSummarize");
+  if (!btn) return;
+  const id = currentMeetingId;
+  // 지금 녹음·후처리 중인 회의는 아직 정밀 STT 결과가 없다
+  const busyHere = id && session.meetingId === id && currentServerState !== "idle";
+  const ok = summaryEnabled && id && currentHasPrecise && !summarizingIds.has(id) && !busyHere;
+  btn.disabled = !ok;
+  btn.textContent = id && summarizingIds.has(id) ? "회의록 작성 중…" : "회의록 다시 만들기";
 }
 
 function showSummary(content) {
@@ -923,7 +1165,7 @@ function showSummary(content) {
   document.getElementById("summaryPanel").innerHTML = `<div class="summary-content">${renderMarkdown(content)}</div>`;
   document.getElementById("summaryStatus").textContent = "완료";
   document.getElementById("summaryActions").style.display = "flex";
-  document.getElementById("btnSummarize").disabled = false;
+  updateSummaryButton();
 }
 
 function renderMarkdown(text) {
@@ -998,10 +1240,11 @@ async function loadHistory() {
 
 async function openMeeting(id) {
   try {
-    const res = await fetch(`/api/meetings/${id}`);
+    const res = await fetch(`/api/meetings/${encodeURIComponent(id)}`);
     const data = await res.json();
     if (!res.ok) throw new Error(data.error);
     currentMeetingId = id;
+    currentSummaryText = "";
     showMeetingInfo(id, data.meta);
 
     const tPanel = document.getElementById("transcriptPanel");
@@ -1031,7 +1274,9 @@ async function openMeeting(id) {
     if (data.meta && data.meta.topic) statusLabel += ` — ${data.meta.topic}`;
     document.getElementById("summaryStatus").textContent = statusLabel;
 
-    document.getElementById("btnSummarize").disabled = !data.transcript;
+    currentHasPrecise = !!data.hasPrecise;
+    if (data.summarizing) summarizingIds.add(id);
+    updateSummaryButton();
   } catch (err) { showError(err.message); }
 }
 
@@ -1077,9 +1322,11 @@ function syncButtons() {
     lockControls();
     return;
   }
+  // 다른 사람이 녹음 중인 회의는 시작한 사람(또는 서버 주인)만 멈추고 이어갈 수 있다
+  const ctl = session.canControl;
   set("btnRecord", st === "idle");
-  set("btnPause", st === "recording" || st === "paused");
-  set("btnStop", st === "recording" || st === "paused" || st === "failed");
+  set("btnPause", ctl && (st === "recording" || st === "paused"));
+  set("btnStop", ctl && (st === "recording" || st === "paused" || st === "failed"));
 
   const pause = document.getElementById("btnPause");
   if (pause) pause.textContent = st === "paused" ? "▶ 재개" : "⏸ 일시정지";
@@ -1088,9 +1335,9 @@ function syncButtons() {
 // 실패 시 서버 상태를 다시 읽어 버튼을 복구한다
 async function refreshState() {
   try {
-    const res = await fetch("/api/status");
+    const res = await fetch(`/api/status?clientId=${encodeURIComponent(CLIENT_ID)}`);
     const data = await res.json();
-    if (data && typeof data.state === "string") currentServerState = data.state;
+    if (data && typeof data.state === "string") applyStatus(data);
   } catch (_) {}
   syncButtons();
 }
@@ -1444,8 +1691,7 @@ const viewPicker = createPicker(document.getElementById("viewPicker"), {
       status.textContent = "저장됨";
       if (data.hasSummary) {
         const hint = document.getElementById("meetingInfoHint");
-        hint.innerHTML = `회의록(summary.md)에는 아직 반영되지 않았습니다. 다시 만들려면 터미널에서 `
-          + `<code>node summarize.js meetings/${escapeHtml(id)} --force</code>`;
+        hint.textContent = "회의록(summary.md)에는 아직 반영되지 않았습니다. 위의 \"회의록 다시 만들기\" 를 누르면 반영됩니다.";
         hint.classList.add("visible");
       }
       loadHistoryIfOpen();
@@ -1493,9 +1739,25 @@ function loadHistoryIfOpen() { if (historyOpen) loadHistory(); }
 
 loadDirectory(true);
 
-fetch("/api/status").then(r => r.json()).then(data => {
-  if (!data.whisperExists || !data.modelExists) showError(`whisper.cpp 경로를 확인하세요. 현재: ${data.whisperDir}`);
-  else document.getElementById("statusDot").className = "status-dot ready";
+fetch(`/api/status?clientId=${encodeURIComponent(CLIENT_ID)}`).then(r => r.json()).then(data => {
+  if (!data.whisperExists || !data.modelExists) {
+    showError(data.whisperDir ? `whisper.cpp 경로를 확인하세요. 현재: ${data.whisperDir}` : "서버에 whisper.cpp 가 준비되지 않았습니다");
+  } else {
+    document.getElementById("statusDot").className = "status-dot ready";
+  }
+
+  // 누구로 접속했는가 — 개인 모드는 서버 주인만
+  me = data.you || me;
+  summaryEnabled = data.summaryEnabled !== false;
+  (data.summarizingIds || []).forEach((id) => summarizingIds.add(id));
+  const who = document.getElementById("whoLabel");
+  who.textContent = me.role === "owner" ? `👤 ${me.email || "이 맥"} (주인)`
+    : me.email ? `👤 ${me.email}` : "👤 게스트";
+  if (me.role !== "owner") {
+    document.getElementById("modePersonal").style.display = "none";
+    setMode("company");
+  }
+  applyStatus(data);
 
   if (!data.whisperStreamExists) {
     console.warn("whisper-stream 바이너리 없음 — 실시간 STT는 비활성화됩니다");

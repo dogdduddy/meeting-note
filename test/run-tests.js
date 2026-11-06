@@ -515,7 +515,8 @@ console.log("\n[4] f32 → WAV 변환");
 
   console.log("\n[7] API — 바이너리/모델 부재 시 녹음 성공을 반환하지 않음");
 
-  await ta("STREAM_MODEL 이 없으면 /api/start 가 실패한다", async () => {
+  // 실시간 자막 모델은 없어도 녹음은 된다 (서버가 녹음한다). 정밀 STT 모델은 반드시 있어야 한다.
+  await ta("CLI_MODEL(정밀 STT) 이 없으면 /api/start 가 실패한다", async () => {
     // 고정 포트는 이전 실행의 잔여 프로세스와 충돌한다
     const net = require("net");
     const port = await new Promise((resolve, reject) => {
@@ -526,15 +527,120 @@ console.log("\n[4] f32 → WAV 변환");
     const env = {
       ...process.env,
       PORT: String(port),
-      STREAM_MODEL_PATH: path.join(tmp, "no-such-model.bin"),
+      CLI_MODEL_PATH: path.join(tmp, "no-such-model.bin"),
+      WHISPER_CLI_BIN: path.join(__dirname, "fake-whisper-cli.js"),
       MEETINGS_DIR: path.join(tmp, "meetings"),
     };
     const r = spawnSync(process.execPath, [path.join(__dirname, "api-probe.js")], {
       env, encoding: "utf-8", timeout: 30000,
     });
     const out = (r.stdout || "").trim();
-    assert.ok(out.includes("START_FAILED"), `기대: START_FAILED, 실제: ${out}\n${r.stderr}`);
+    assert.ok(out.includes("START_FAILED") && out.includes("정밀 STT 모델"), `기대: START_FAILED(정밀 STT 모델), 실제: ${out}\n${r.stderr}`);
   });
+
+  console.log("\n[8] 서버 녹음기 (PcmRecorder)");
+  {
+    const { PcmRecorder, ZERO_RUN_ALERT_SAMPLES } = require("../lib/recorder");
+    const f32 = (arr) => { const b = Buffer.alloc(arr.length * 4); arr.forEach((v, i) => b.writeFloatLE(v, i * 4)); return b; };
+    const sine = (n, amp = 0.2) => f32(Array.from({ length: n }, (_, i) => Math.sin((i + 1) / 30) * amp));   // 첫 샘플도 0 이 아니게
+    const zeros = (n) => Buffer.alloc(n * 4);
+
+    t("쓴 만큼 파일과 stats 가 일치하고 evaluatePart 가 채택한다", () => {
+      const p = path.join(tmp, "rec1.f32");
+      const r = new PcmRecorder(p).open();
+      assert.ok(r.write(sine(16000)).ok);
+      assert.ok(r.write(sine(32000)).ok);
+      const st = r.close();
+      assert.strictEqual(st.written_samples, 48000);
+      assert.strictEqual(st.captured_samples, 48000);
+      assert.strictEqual(fs.statSync(p).size, 48000 * 4);
+      assert.ok(st.signal_peak_abs > 0.19 && st.signal_rms > 0);
+      const v = evaluatePart({ stopResult: okStop, stats: st, statsCount: 1, parseErrors: [], pcmPath: p });
+      assert.ok(v.accepted, v.reasons.join(" / "));
+    });
+
+    t("연속 3초 digital zero → missing, 신호가 돌아오면 restored 와 유실 구간", () => {
+      const events = [];
+      const r = new PcmRecorder(path.join(tmp, "rec2.f32"), {
+        onSignalMissing: (e) => events.push(["missing", e.samples]),
+        onSignalRestored: (e) => events.push(["restored", e.atSample, e.samples]),
+      }).open();
+      r.write(sine(16000));
+      r.write(zeros(ZERO_RUN_ALERT_SAMPLES - 1600));
+      assert.deepStrictEqual(events, [], "3초 전에는 알리지 않는다");
+      r.write(zeros(1600 * 5));
+      assert.strictEqual(events.length, 1);
+      assert.strictEqual(events[0][0], "missing");
+      r.write(sine(1600));
+      assert.strictEqual(events[1][0], "restored");
+      assert.strictEqual(events[1][1], 16000, "유실 시작 위치");
+      assert.strictEqual(events[1][2], ZERO_RUN_ALERT_SAMPLES - 1600 + 8000);
+      const st = r.close();
+      assert.strictEqual(r.signalLoss.length, 1);
+      assert.ok(st.signal_nonzero_samples > 0);
+    });
+
+    t("끝까지 이어진 1초 이상 zero 구간은 openEnded 로 기록, 짧은 zero 는 무시", () => {
+      const a = new PcmRecorder(path.join(tmp, "rec3.f32")).open();
+      a.write(sine(16000)); a.write(zeros(20000)); a.close();
+      assert.deepStrictEqual(a.signalLoss, [{ atSample: 16000, samples: 20000, openEnded: true }]);
+      const b = new PcmRecorder(path.join(tmp, "rec4.f32")).open();
+      b.write(sine(16000)); b.write(zeros(800)); b.close();
+      assert.deepStrictEqual(b.signalLoss, []);
+    });
+
+    t("NaN 샘플은 nonfinite 로 세고 evaluatePart 가 거부한다", () => {
+      const p = path.join(tmp, "rec5.f32");
+      const r = new PcmRecorder(p).open();
+      r.write(f32([0.1, NaN, 0.2, Infinity]));
+      const st = r.close();
+      assert.strictEqual(st.signal_nonfinite_samples, 2);
+      const v = evaluatePart({ stopResult: okStop, stats: st, statsCount: 1, parseErrors: [], pcmPath: p });
+      assert.ok(!v.accepted && v.reasons.some((x) => x.includes("NaN")));
+    });
+
+    t("닫힌 뒤 write 는 실패를 돌려준다 (조용히 버리지 않는다)", () => {
+      const r = new PcmRecorder(path.join(tmp, "rec6.f32")).open();
+      r.close();
+      assert.strictEqual(r.write(sine(160)).ok, false);
+    });
+  }
+
+  console.log("\n[9] 접속자 식별 (lib/access.js)");
+  {
+    const { createAccess, canSee, isLoopback } = require("../lib/access");
+    const reqOf = (remoteAddress, headers = {}) => ({ socket: { remoteAddress }, headers });
+
+    await ta("loopback + 프록시 헤더 없음 → owner, 프록시를 거치면 guest, 바깥 주소도 guest", async () => {
+      const a = createAccess({ ownerEmail: "Me@X.com" });
+      assert.deepStrictEqual(await a.identify(reqOf("127.0.0.1")), { role: "owner", email: "me@x.com", via: "local" });
+      assert.strictEqual((await a.identify(reqOf("::ffff:127.0.0.1"))).role, "owner");
+      // cloudflared 도 loopback 으로 들어온다 — 헤더로 구분한다
+      assert.strictEqual((await a.identify(reqOf("127.0.0.1", { "cf-ray": "x" }))).role, "guest");
+      assert.strictEqual((await a.identify(reqOf("127.0.0.1", { "x-forwarded-for": "1.2.3.4" }))).role, "guest");
+      assert.strictEqual((await a.identify(reqOf("192.168.0.20"))).role, "guest");
+    });
+
+    await ta("Access 설정이 있으면 토큰 없는 바깥 요청은 null(401), 이메일 헤더만으로는 통과하지 못한다", async () => {
+      const a = createAccess({ teamDomain: "t.cloudflareaccess.com", aud: "x", fetch: async () => { throw new Error("no network"); }, log: () => {} });
+      assert.strictEqual(await a.identify(reqOf("127.0.0.1", { "cf-ray": "x" })), null);
+      assert.strictEqual(await a.identify(reqOf("127.0.0.1", { "cf-ray": "x", "cf-access-authenticated-user-email": "boss@x.com" })), null);
+      assert.strictEqual(await a.identify(reqOf("127.0.0.1", { "cf-access-jwt-assertion": "a.b.c" })), null);
+      assert.strictEqual((await a.identify(reqOf("127.0.0.1"))).role, "owner");
+    });
+
+    t("canSee: 개인 모드와 모드 모르는 회의는 owner 만", () => {
+      const owner = { role: "owner" }, member = { role: "member" }, guest = { role: "guest" };
+      assert.ok(canSee(owner, { mode: "personal" }) && canSee(owner, null));
+      assert.ok(canSee(member, { mode: "company" }) && canSee(guest, { mode: "company" }));
+      assert.ok(!canSee(member, { mode: "personal" }) && !canSee(guest, null) && !canSee(null, { mode: "company" }));
+    });
+
+    t("isLoopback", () => {
+      assert.ok(isLoopback("127.0.0.1") && isLoopback("::1") && isLoopback("::ffff:127.0.0.1") && isLoopback("127.0.0.2"));
+      assert.ok(!isLoopback("192.168.1.1") && !isLoopback("::ffff:10.0.0.1") && !isLoopback(undefined));
+    });
+  }
 
   console.log(`\n결과: ${pass} 통과 / ${fail} 실패\n`);
   fs.rmSync(tmp, { recursive: true, force: true });
