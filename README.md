@@ -1,7 +1,7 @@
 # meeting-note — 회의 녹음 → 실시간 자막 → 회의록
 
 브라우저로 회의를 녹음하면, 서버 맥이 실시간 자막을 띄우고 회의가 끝나면 정밀 전사와 회의록(`summary.md`)까지 자동으로 만든다.
-음성 인식은 전부 서버 맥 안에서(whisper.cpp) 돌고, 회의록 작성만 Claude 개인 구독(Claude Code CLI)을 쓴다.
+음성 인식은 전부 서버 맥 안에서(기본은 실시간 자막 Cohere Transcribe 2.0 Nano, 정밀 전사 whisper.cpp — 화면에서 바꿀 수 있다) 돌고, 회의록 작성만 Claude 개인 구독(Claude Code CLI)을 쓴다.
 
 - 같은 회사 동료도 자기 맥 브라우저에서 접속해 녹음한다. 설치할 것은 없다.
 - 주소는 Cloudflare 터널로 연 `https://…` 하나다. 이메일 로그인(Cloudflare Access)으로 사람을 구분한다.
@@ -40,6 +40,7 @@
 | `lib/recorder.js` | 받은 PCM 을 파일에 쓰고 신호 통계(무음·끊김)를 낸다 |
 | `lib/access.js` | 접속자 판정 (주인 / 멤버 / 게스트), Cloudflare Access JWT 검증 |
 | `lib/capture.js` | 녹음 무결성 판정, f32 → WAV 변환 |
+| `lib/cohere.js`, `tools/cohere_stt.py` | Transcribe 2.0 Nano 로 자막·정밀 전사 (mlx-audio) |
 | `lib/claude-summary.js` | `claude -p` 로 회의록 생성 (도구·MCP 모두 끔) |
 | `lib/people.js` | 사람 명부와 회의 참석자 |
 | `public/` | 웹 화면 (`index.html`), 브라우저 녹음 (`capture.js`, `capture-worklet.js`) |
@@ -51,7 +52,7 @@
 | `docs/remote-access.md` | 접속 권한 규칙과 환경변수 상세 |
 | `PLAN.md` | 설계 기록 |
 
-git 에 **들어가지 않는 것**: `models/`(whisper 모델), `meetings/`(녹음·회의록), `people.json`(동료 실명).
+git 에 **들어가지 않는 것**: `models/`(음성인식 모델), `.venv-cohere/`(Nano 실행 환경), `meetings/`(녹음·회의록), `people.json`(동료 실명).
 
 ### 회의 폴더 (`meetings/<날짜_시각>/`)
 
@@ -61,7 +62,7 @@ git 에 **들어가지 않는 것**: `models/`(whisper 모델), `meetings/`(녹�
 | `realtime.txt`, `part_*.observations.jsonl` | 실시간 자막 |
 | `precise.txt`, `merged.txt` | 정밀 전사 |
 | `summary.md` | 회의록 |
-| `meta.json` | 모드, 시작한 사람, 참석자 |
+| `meta.json` | 모드, 음성인식 구성(`engine`, 2-4-1), 시작한 사람, 참석자 |
 | `capture_report.json` | 녹음 무결성 보고 (끊김·누락 구간) |
 
 ---
@@ -173,6 +174,35 @@ mkdir -p ~/meeting-app/models && cd ~/meeting-app/models && curl -L -o ggml-smal
 | `ggml-small.bin` | 465MB | 실시간 자막 |
 | `ggml-large-v3-turbo-q5_0.bin` | 547MB | 종료 후 정밀 전사 |
 
+### 2-4-1. Transcribe 2.0 Nano (권장, Apple Silicon 전용)
+
+기본 구성에서 실시간 자막을 맡는 음성인식 모델이다. 설치하지 않으면 자막도 whisper 로 만든다. Cohere 가 2026-12-07 에 공개한 [Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)(450M, Apache 2.0)를 맥용으로 변환한 [8bit 판](https://huggingface.co/mlx-community/cohere-transcribe-2.0-nano-8bit)을 쓴다.
+
+```bash
+cd ~/meeting-app && bash tools/setup-cohere.sh
+```
+
+모델 0.57GB 와 전용 파이썬 환경(`.venv-cohere/`, 약 0.4GB)을 받는다. 파이썬 3.11 이상이나 `uv`(`brew install uv`)가 필요하다. 설치한 뒤 화면을 새로고침하면 된다.
+
+화면의 **음성인식 모델**에서 고르는 구성:
+
+| 구성 (`engine`) | 실시간 자막 | 정밀 전사 |
+|---|---|---|
+| **Nano 자막 + Whisper 전사** (`nano-whisper`, 기본) | Nano | Whisper |
+| Whisper (`whisper`) | Whisper | Whisper |
+| Transcribe 2.0 Nano (`cohere-nano`) | Nano | Nano |
+
+두 모델의 차이:
+
+| | Whisper | Transcribe 2.0 Nano |
+|---|---|---|
+| 실시간 자막 | `ggml-small`, 3초마다 최근 8초를 다시 전사 | 말이 0.6초 멈춘 곳에서 잘라 한 번씩 전사 (안 멈추면 10초마다) |
+| 정밀 전사 | `ggml-large-v3-turbo-q5_0` | 같은 Nano 모델로 35초씩 |
+| 주제·참석자 이름 힌트 | 쓴다 | 쓰지 못한다 (모델이 프롬프트를 받지 않는다. 회의록 작성에는 쓰인다) |
+| 환각 줄 거르기 | 한다 | 하지 않는다 (글자가 없는 줄만 뺀다) |
+
+고른 구성은 `meta.json` 의 `engine` 에 남고, 녹음 중에는 바꿀 수 없다. 한쪽 모델만 설치해도 그 모델만 쓰는 구성으로 녹음할 수 있다.
+
 ### 2-5. 사람 명부
 
 ```bash
@@ -225,7 +255,7 @@ cd ~/meeting-app && npm test
 cd ~/meeting-app && npm start
 ```
 
-시작 배너에서 `whisper-cli`, `whisper-stream`, `Model(정밀)`, `Model(실시간)` 이 모두 ✅ 인지 본다.
+시작 배너에서 `whisper-cli`, `whisper-stream`, `Model(정밀)`, `Model(실시간)` 이 모두 ✅ 인지 본다. Transcribe 2.0 Nano 를 설치했으면 그 줄도 ✅ 여야 한다.
 서버 맥의 Chrome 에서 `http://localhost:3456` 을 열고 녹음 시작 → 마이크 허용 → 30초쯤 말하기 → 종료.
 정밀 전사가 끝나고 회의록 탭에 내용이 채워지면 성공이다. 확인했으면 `Ctrl+C` 로 끈다.
 
@@ -535,6 +565,8 @@ LaunchAgent plist 의 `EnvironmentVariables` 나 `npm start` 앞에 둔다.
 | `PEOPLE_FILE` | `people.json` | 사람 명부 위치 |
 | `STREAM_MODEL_PATH` | `models/ggml-small.bin` | 실시간 자막 모델 |
 | `CLI_MODEL_PATH` | `models/ggml-large-v3-turbo-q5_0.bin` | 정밀 전사 모델 |
+| `COHERE_PYTHON_BIN` | `.venv-cohere/bin/python` | Transcribe 2.0 Nano 를 돌릴 파이썬 |
+| `COHERE_MODEL_DIR` | `models/cohere-transcribe-2.0-nano-8bit` | Transcribe 2.0 Nano 모델 폴더 |
 | `SOURCE_GRACE_MS` | `90000` | 녹음 기기 연결이 끊긴 뒤 자동 일시정지까지 |
 | `ABANDON_MS` | `1800000` | 녹음 기기가 돌아오지 않을 때 자동 종료까지 |
 

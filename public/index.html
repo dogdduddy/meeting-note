@@ -52,6 +52,15 @@ header h1 span { color: var(--text2); font-weight: 400; }
 .mode-toggle button:hover:not(.active):not(:disabled) { background: var(--surface2); }
 .mode-toggle button:disabled { opacity: 0.4; cursor: not-allowed; }
 
+/* 음성인식 모델 선택 */
+.engine-row { display: flex; gap: 10px; margin-bottom: 16px; align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--text2); }
+.engine-hint { font-size: 12px; color: var(--text2); }
+@media (max-width: 480px) {
+  #engineToggle { flex-direction: column; width: 100%; }
+  #engineToggle button { border-right: none; border-bottom: 1px solid var(--border); }
+  #engineToggle button:last-child { border-bottom: none; }
+}
+
 .topic-input {
   flex: 1; min-width: 200px; padding: 8px 14px; font-size: 13px;
   background: var(--surface); color: var(--text);
@@ -392,6 +401,13 @@ button {
     <input type="text" class="topic-input" id="topicInput" placeholder="회의 주제를 입력하세요 (예: 스프린트 회고, Q2 계획)">
   </div>
 
+  <!-- 음성인식 모델: 실시간 자막과 종료 후 정밀 전사에 무엇을 쓸지 고른다. 버튼은 서버가 알려준 목록으로 만든다 -->
+  <div class="engine-row">
+    <span id="engineLabel">음성인식 모델</span>
+    <div class="mode-toggle" id="engineToggle" role="group" aria-labelledby="engineLabel"></div>
+    <span class="engine-hint" id="engineHint"></span>
+  </div>
+
   <!-- 참석자: 녹음 중에도 고칠 수 있다 (늦게 들어온 사람) -->
   <div class="participants-row">
     <div id="setupPicker"></div>
@@ -512,6 +528,49 @@ function setMode(mode) {
     : "메모 주제를 입력하세요 (예: 독서 메모, 아이디어 정리)";
 }
 
+// ─── 음성인식 모델 선택 ───
+// 고른 값은 이 브라우저에 남는다. 녹음 중인 회의가 보이면 그 회의의 모델을 보여준다.
+let engines = [];             // 서버가 알려준 목록 [{ id, label, available, usesPrompt, reason }]
+let currentEngine = null;
+// 예전 키(meetingEngine)는 나눠 쓰는 구성이 생기기 전의 선택이라 이어받지 않는다
+const ENGINE_KEY = "meetingSttSetup";
+
+function initEngines(list, defaultId) {
+  engines = list || [];
+  const usable = (id) => engines.some((e) => e.id === id && e.available);
+  currentEngine = [localStorage.getItem(ENGINE_KEY), defaultId].find(usable)
+    || (engines.find((e) => e.available) || {}).id || null;
+  renderEngines();
+}
+
+function setEngine(id) {
+  currentEngine = id;
+  localStorage.setItem(ENGINE_KEY, id);
+  renderEngines();
+}
+
+function renderEngines() {
+  const locked = currentServerState !== "idle";
+  const shown = (locked && session.engine) || currentEngine;
+  const box = document.getElementById("engineToggle");
+  box.replaceChildren(...engines.map((e) => {
+    const b = document.createElement("button");
+    b.textContent = e.label;
+    b.classList.toggle("active", e.id === shown);
+    b.setAttribute("aria-pressed", String(e.id === shown));
+    b.disabled = locked || !e.available;
+    if (!e.available) b.title = e.reason;
+    b.onclick = () => setEngine(e.id);
+    return b;
+  }));
+  const sel = engines.find((e) => e.id === shown);
+  const missing = engines.filter((e) => !e.available);
+  document.getElementById("engineHint").textContent =
+    sel && !sel.usesPrompt ? "주제와 참석자 이름은 음성인식 힌트로 쓰이지 않습니다 (회의록 작성에는 쓰입니다)"
+    : missing.length ? `${missing.map((e) => e.label).join(", ")} 사용 불가 — ${[...new Set(missing.map((e) => e.reason))].join(" · ")}`
+    : "";
+}
+
 // ─── 원격 녹음: 이 브라우저의 id ───
 // 브라우저마다 하나. 새로고침하거나 탭을 다시 열어도 같은 녹음 기기로 인식된다.
 const CLIENT_ID = (() => {
@@ -524,7 +583,7 @@ const CLIENT_ID = (() => {
 })();
 
 // 서버가 접속자마다 알려주는 값
-let session = { canControl: false, isSource: false, sessionVisible: false, meetingId: null, part: null };
+let session = { canControl: false, isSource: false, sessionVisible: false, meetingId: null, part: null, engine: null };
 let me = { role: "guest", email: null };
 let summarizingIds = new Set();
 let summaryEnabled = true;
@@ -559,7 +618,7 @@ window.addEventListener("beforeunload", (e) => {
 
 function applyStatus(data) {
   if (typeof data.state === "string") currentServerState = data.state;
-  for (const k of ["canControl", "isSource", "sessionVisible", "meetingId", "part"]) {
+  for (const k of ["canControl", "isSource", "sessionVisible", "meetingId", "part", "engine"]) {
     if (k in data) session[k] = data[k];
   }
   // 서버에서 녹음이 멈췄는데(다른 사람이 멈춤·자동 일시정지) 이 브라우저가 아직 보내고 있으면 멈춘다
@@ -576,6 +635,7 @@ function applyStatus(data) {
   if (st === "recording") dot.className = "status-dot recording";
   else if (st === "paused") dot.className = "status-dot paused";
   syncButtons();
+  renderEngines();
   updateBusyBanner();
   updateSummaryButton();
 }
@@ -830,7 +890,7 @@ function handleTranscribing(data) {
       statusDot.className = "status-dot processing";
       timer.className = "timer processing";
       document.getElementById("processingTitle").textContent = "정밀 STT 변환 중";
-      document.getElementById("processingMsg").textContent = data.message || "Whisper AI가 녹음 파일을 정밀 분석하고 있습니다...";
+      document.getElementById("processingMsg").textContent = data.message || "녹음 파일을 정밀 분석하고 있습니다...";
       // 파이프라인 스텝
       setPipelineStep("precise");
       break;
@@ -924,7 +984,7 @@ function setUIState(state) {
   const statusDot = document.getElementById("statusDot");
   const timer = document.getElementById("timer");
   const topicInput = document.getElementById("topicInput");
-  const modeButtons = document.querySelectorAll(".mode-toggle button");
+  const modeButtons = document.querySelectorAll("#modeCompany, #modePersonal");
   const statusBar = document.getElementById("recordingStatusBar");
   const sourceTabs = document.getElementById("sourceTabs");
 
@@ -1003,6 +1063,7 @@ async function startRecording() {
     try {
       data = await postJSON("/api/start", {
         mode: currentMode,
+        engine: currentEngine || undefined,
         topic: document.getElementById("topicInput").value,
         participants: sentParticipants,
       });
@@ -1230,6 +1291,7 @@ async function loadHistory() {
         </div>
         <div class="history-item-badges">
           <span class="history-item-mode ${modeClass}">${modeLabel}</span>
+          ${m.engineLabel ? `<span title="음성인식 모델">${escapeHtml(m.engineLabel)}</span>` : ""}
           <span class="${m.hasTranscript ? 'has' : ''}">트랜스크립트</span>
           <span class="${m.hasSummary ? 'has' : ''}">요약</span>
         </div>
@@ -1740,8 +1802,9 @@ function loadHistoryIfOpen() { if (historyOpen) loadHistory(); }
 loadDirectory(true);
 
 fetch(`/api/status?clientId=${encodeURIComponent(CLIENT_ID)}`).then(r => r.json()).then(data => {
-  if (!data.whisperExists || !data.modelExists) {
-    showError(data.whisperDir ? `whisper.cpp 경로를 확인하세요. 현재: ${data.whisperDir}` : "서버에 whisper.cpp 가 준비되지 않았습니다");
+  initEngines(data.engines, data.defaultEngine);
+  if (!currentEngine) {
+    showError(`쓸 수 있는 음성인식 모델이 없습니다 — ${engines.map((e) => `${e.label}: ${e.reason}`).join(" / ")}`);
   } else {
     document.getElementById("statusDot").className = "status-dot ready";
   }

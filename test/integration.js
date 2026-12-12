@@ -83,6 +83,9 @@ async function startServer(env = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mint-"));
   const modelStub = path.join(tmp, "model.bin");
   fs.writeFileSync(modelStub, "stub");
+  const cohereModel = path.join(tmp, "cohere-model");
+  fs.mkdirSync(cohereModel);
+  fs.writeFileSync(path.join(cohereModel, "model.safetensors"), "stub");
 
   const proc = spawn(process.execPath, [path.join(ROOT, "server.js")], {
     cwd: ROOT,
@@ -96,6 +99,8 @@ async function startServer(env = {}) {
       NOTIFY: "off",                                            // 테스트마다 맥 알림을 띄우지 않는다
       STREAM_MODEL_PATH: modelStub,
       CLI_MODEL_PATH: modelStub,
+      COHERE_PYTHON_BIN: path.join(ROOT, "test", "fake-cohere.js"),
+      COHERE_MODEL_DIR: cohereModel,
       MEETINGS_DIR: path.join(tmp, "meetings"),
       PEOPLE_FILE: path.join(tmp, "people.json"),               // 저장소의 실제 명부를 건드리지 않는다
       OWNER_EMAIL: "",
@@ -149,7 +154,7 @@ async function stopServer(srv) {
 // 이 저장소의 fake 자식이 남아 있는지 센다
 function countFakeChildren() {
   try {
-    const out = execSync("pgrep -f 'meeting-app/test/fake-whisper' || true", { encoding: "utf-8" });
+    const out = execSync("pgrep -f 'meeting-app/test/fake-(whisper|cohere)' || true", { encoding: "utf-8" });
     return out.trim() ? out.trim().split("\n").length : 0;
   } catch (_) { return 0; }
 }
@@ -189,7 +194,8 @@ async function connectClient(opts = {}) {
   const c = {
     ws, clientId, msgs, part: null, seq: 0,
     async start(body = {}) {
-      const r = await req("/api/start", "POST", { clientId, mode: "company", ...body }, hdr);
+      // 녹음·자막 테스트는 fake whisper 로 돈다. 기본 구성은 { engine: undefined } 로 따로 확인한다
+      const r = await req("/api/start", "POST", { clientId, mode: "company", engine: "whisper", ...body }, hdr);
       if (r.status === 200) { c.part = r.body.part; c.seq = 0; }
       return r;
     },
@@ -1042,6 +1048,138 @@ async function t(name, envOrFn, maybeFn) {
     assert.strictEqual(r.status, 500);
     assert.ok(/형식 오류/.test(r.body.error), r.raw);
   });
+
+  console.log("\n[통합] 음성인식 모델 선택");
+
+  const NANO = "cohere-nano";
+  const HYBRID = "nano-whisper";
+  const readText = (dir, f) => fs.readFileSync(path.join(dir, f), "utf-8");
+
+  await t("Transcribe Nano 로 녹음하면 자막·정밀 전사 모두 그 모델로 하고 meta·목록에 남는다", async () => {
+    const c = await connectClient();
+    const r = await c.start({ engine: NANO });
+    assert.strictEqual(r.status, 200, r.raw);
+    c.send(16000);
+    // whisper 용 환각 필터를 타면 "네." 와 "감사합니다." 가 사라진다
+    await waitFor(() => c.has("transcript", (m) => m.line.text === "네."), 5000, "Nano 자막");
+    const st = await req(`/api/status?clientId=${c.clientId}`, "GET");
+    assert.strictEqual(st.body.engine, NANO);
+    // 일시정지 뒤에도 같은 모델로 이어진다
+    await c.pause();
+    await c.resume();
+    c.send(16000);
+    await waitFor(() => c.msgs.filter((m) => m.type === "transcript" && m.line.text === "네.").length >= 2, 5000, "재개 뒤 자막");
+    await c.stop();
+    await waitState("idle");
+    assert.strictEqual(readText(r.body.meetingDir, "precise.txt"), "나노가 전사한 첫 문장입니다.\n감사합니다.");
+    assert.strictEqual(readMeta(r.body.meetingDir).engine, NANO);
+    const list = await req("/api/meetings", "GET");
+    assert.strictEqual(list.body[0].engineLabel, "Transcribe 2.0 Nano");
+  });
+
+  await t("기본 구성은 자막 Nano, 정밀 전사 whisper 다", async () => {
+    const st = await req("/api/status", "GET");
+    assert.strictEqual(st.body.defaultEngine, HYBRID);
+    assert.ok(st.body.engines.find((e) => e.id === HYBRID).usesPrompt, "정밀 전사가 whisper 라 힌트를 쓴다");
+    const c = await connectClient();
+    const r = await c.start({ engine: undefined, topic: "로드맵" });
+    assert.strictEqual(r.status, 200, r.raw);
+    c.send(16000);
+    // whisper 용 환각 필터가 Nano 자막에 걸리면 "네." 가 사라진다
+    await waitFor(() => c.has("transcript", (m) => m.line.text === "네."), 5000, "Nano 자막");
+    await c.stop();
+    await waitState("idle");
+    assert.ok(/fake precise transcript/.test(readText(r.body.meetingDir, "precise.txt")));
+    assert.ok(!/나노가/.test(readText(r.body.meetingDir, "precise.txt")));
+    const meta = readMeta(r.body.meetingDir);
+    assert.strictEqual(meta.engine, HYBRID);
+    assert.strictEqual(meta.stream.mode, "utterance");
+    assert.ok(/로드맵/.test(meta.prompt));
+    // 모델을 기록하기 전의 회의는 기본 구성이 바뀌어도 whisper 로 보인다
+    let list = await req("/api/meetings", "GET");
+    assert.strictEqual(list.body[0].engineLabel, "Nano 자막 + Whisper 전사");
+    const old = path.join(path.dirname(r.body.meetingDir), "20200101_000000");
+    fs.mkdirSync(old);
+    fs.writeFileSync(path.join(old, "meta.json"), JSON.stringify({ ...meta, engine: undefined }));
+    list = await req("/api/meetings", "GET");
+    assert.strictEqual(list.body.find((m) => m.id === "20200101_000000").engineLabel, "Whisper");
+  });
+
+  await t("whisper 를 고르면 자막·정밀 전사 모두 whisper, 모르는 모델은 400", async () => {
+    const c = await connectClient();
+    for (const engine of ["nope", "toString", 3, null]) {
+      const bad = await c.start({ engine });
+      assert.strictEqual(bad.status, 400, `${engine}: ${bad.raw}`);
+    }
+    const r = await c.start({ engine: "whisper" });
+    assert.strictEqual(r.status, 200, r.raw);
+    assert.strictEqual(readMeta(r.body.meetingDir).engine, "whisper");
+    assert.strictEqual(readMeta(r.body.meetingDir).stream.mode, "sliding");
+    c.send(16000);
+    await c.stop();
+    await waitState("idle");
+    assert.ok(/fake precise transcript/.test(readText(r.body.meetingDir, "precise.txt")));
+  });
+
+  await t("설치하지 않은 모델은 목록에 이유가 나오고 시작을 막는다. 다른 모델은 쓸 수 있다",
+    { COHERE_MODEL_DIR: "/nonexistent/cohere" }, async () => {
+      const st = await req("/api/status", "GET");
+      const byId = Object.fromEntries(st.body.engines.map((e) => [e.id, e]));
+      assert.ok(byId.whisper.available && !byId[NANO].available && !byId[HYBRID].available);
+      assert.strictEqual(st.body.defaultEngine, "whisper", "Nano 가 없으면 whisper 로 시작한다");
+      assert.ok(/setup-cohere/.test(byId[NANO].reason));
+      const guest = await req("/api/status", "GET", null, { "cf-ray": "x" });
+      const seen = guest.body.engines.find((e) => e.id === NANO);
+      assert.ok(!seen.available && !/nonexistent/.test(seen.reason), "게스트에게 서버 경로를 보이면 안 된다");
+      const c = await connectClient();
+      assert.strictEqual((await c.start({ engine: NANO })).status, 500);
+      assert.strictEqual((await c.start({ engine: HYBRID })).status, 500);
+      const r = await c.start({ engine: undefined });
+      assert.strictEqual(r.status, 200, r.raw);
+      assert.strictEqual(readMeta(r.body.meetingDir).engine, "whisper");
+    });
+
+  await t("whisper 가 없어도 Nano 로는 녹음할 수 있다", { CLI_MODEL_PATH: "/nonexistent/model" }, async () => {
+    const c = await connectClient();
+    assert.strictEqual((await c.start()).status, 500);
+    assert.strictEqual((await c.start({ engine: HYBRID })).status, 500);
+    assert.strictEqual((await c.start({ engine: NANO })).status, 200);
+  });
+
+  await t("기본 구성에서 Nano 자막이 죽어도 whisper 정밀 전사는 된다", { FAKE_COHERE: "die-before-ready" }, async () => {
+    const c = await connectClient();
+    const r = await c.start({ engine: HYBRID });
+    await waitFor(() => c.has("recording-error", (m) => /실시간 자막을 쓸 수 없습니다/.test(m.message)), 5000, "자막 중단 안내");
+    c.send(16000);
+    assert.strictEqual((await c.stop()).status, 200);
+    await waitState("idle");
+    assert.ok(/fake precise transcript/.test(readText(r.body.meetingDir, "precise.txt")));
+  });
+
+  await t("Nano 자막이 준비 전에 죽으면 재시도 없이 알리고 녹음은 계속된다",
+    { FAKE_COHERE: "die-before-ready" }, async () => {
+      const c = await connectClient();
+      const r = await c.start({ engine: NANO });
+      await waitFor(() => c.has("recording-error", (m) => /실시간 자막을 쓸 수 없습니다/.test(m.message)), 5000, "자막 중단 안내");
+      assert.ok(!c.has("recording-error", (m) => /CPU/.test(m.message)));
+      c.send(16000);
+      assert.strictEqual((await c.stop()).status, 200);
+      await waitState("idle");
+      assert.ok(fs.existsSync(path.join(r.body.meetingDir, "precise.txt")));
+    });
+
+  for (const [kind, what] of [["truncated", "끝까지"], ["fail", "simulated failure"]]) {
+    await t(`Nano 정밀 전사 실패(${kind})는 완료로 표시하지 않고 녹음을 남긴다`, { FAKE_COHERE: kind }, async () => {
+      const c = await connectClient();
+      const r = await c.start({ engine: NANO });
+      c.send(16000);
+      await c.stop();
+      await waitFor(() => c.has("transcribing", (m) => m.status === "error" && m.message.includes(what)), 5000, "전사 실패 안내");
+      await waitState("idle");
+      assert.ok(!fs.existsSync(path.join(r.body.meetingDir, "precise.txt")));
+      assert.ok(fs.existsSync(path.join(r.body.meetingDir, "full.wav")));
+    });
+  }
 
   const leftover = countFakeChildren();
   console.log(`\n테스트 종료 후 남은 fake 자식: ${leftover}`);

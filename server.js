@@ -12,6 +12,7 @@ const { notify } = require("./lib/notify");
 const people = require("./lib/people");
 const { PcmRecorder } = require("./lib/recorder");
 const { createAccess, canSee } = require("./lib/access");
+const cohere = require("./lib/cohere");
 
 // ─── 설정 ───────────────────────────────────────────
 const PORT = Number(process.env.PORT) || 3456;
@@ -140,9 +141,84 @@ function isHallucination(text) {
   return false;
 }
 
+// ─── 음성인식 엔진 ──────────────────────────────────
+// 모델마다 실시간 자막과 정밀 전사를 어떻게 하는지 적는다.
+//   missing()          정밀 전사를 할 수 없는 이유 (할 수 있으면 null)
+//   realtimeMissing()  실시간 자막을 할 수 없는 이유
+//   cpuRetry           자막이 준비 전에 죽으면 CPU 로 한 번 더 띄워 볼 것인가
+//   usesPrompt         정밀 전사에서 주제·참석자 이름을 인식 힌트로 쓰는가
+//   isNoise(text)      자막 화면에서 뺄 줄인가
+const STT = {
+  whisper: {
+    label: "Whisper",
+    usesPrompt: true,
+    cpuRetry: true,
+    missing() {
+      const exec = ensureExecutable(WHISPER_CLI);
+      if (!exec.ok) return exec.error;
+      return fs.existsSync(CLI_MODEL) ? null : `정밀 STT 모델을 찾을 수 없습니다: ${CLI_MODEL}`;
+    },
+    realtimeMissing() {
+      const exec = ensureExecutable(WHISPER_STREAM);
+      if (!exec.ok) return exec.error;
+      return fs.existsSync(STREAM_MODEL) ? null : `실시간 STT 모델이 없습니다: ${STREAM_MODEL}`;
+    },
+    realtimeCommand: (forceCpu) => [WHISPER_STREAM, [
+      "-m", STREAM_MODEL, "-l", "ko",
+      "--step", "3000", "--length", "8000", "-vth", "0.6", "--keep", "200",
+      "--json", "--pcm-stdin",
+      ...(forceCpu ? ["-ng"] : []),
+    ]],
+    // 사용 모드와 파라미터를 기록한다 (PLAN.md 결정 20)
+    streamMeta: { mode: "sliding", step_ms: 3000, length_ms: 8000, keep_ms: 200, vad_thold: 0.6 },
+    isNoise: isHallucination,
+    transcribe: async (wavPath, { prompt }) => (await runWhisperCli(wavPath, prompt)).lines,
+  },
+  nano: {
+    label: "Transcribe 2.0 Nano",
+    usesPrompt: false,   // 모델이 자유 프롬프트를 받지 않는다
+    cpuRetry: false,
+    missing: () => cohere.missingReason(),
+    realtimeMissing: () => cohere.missingReason(),
+    realtimeCommand: () => [cohere.PYTHON, cohere.streamArgs()],
+    streamMeta: { mode: "utterance", max_ms: 10000, pause_ms: 600 },
+    // isHallucination 은 whisper 가 무음에서 지어내는 문구용이다. 이 모델에 쓰면
+    // "네.", "감사합니다." 처럼 실제로 한 말까지 지운다. 글자가 없는 줄만 뺀다.
+    isNoise: (text) => !/[\p{L}\p{N}]/u.test(text),
+    transcribe: async (wavPath, { onProgress }) => {
+      const segments = await cohere.transcribeFile(wavPath, {
+        onSpawn: (proc) => {
+          preciseProc = proc;
+          proc.once("exit", () => { if (preciseProc === proc) preciseProc = null; });
+        },
+        onProgress: ({ done, total }) => onProgress(Math.round((done / total) * 100)),
+      });
+      return segments
+        .map((seg) => ({ time: kstISO(), text: seg.text.trim() }))
+        .filter((l) => !STT.nano.isNoise(l.text));
+    },
+  },
+};
+
+// 화면에서 고르는 구성. 회의를 시작할 때 하나를 고르고 meta.json 의 engine 에 id 를 남긴다.
+// 자막은 Nano 가, 정밀 전사는 whisper 가 나아서 둘을 나눠 쓰는 구성이 기본이다.
+const ENGINES = {
+  "nano-whisper": { label: "Nano 자막 + Whisper 전사", realtime: STT.nano, precise: STT.whisper },
+  whisper: { label: "Whisper", realtime: STT.whisper, precise: STT.whisper },
+  "cohere-nano": { label: "Transcribe 2.0 Nano", realtime: STT.nano, precise: STT.nano },
+};
+
+// 이 구성으로 시작할 수 없는 이유. 자막은 없어도 녹음은 되지만, 자막 모델을 따로 고른 구성은
+// 그 모델이 없으면 고르는 뜻이 없다.
+const engineMissing = (e) => e.precise.missing() || (e.realtime !== e.precise ? e.realtime.realtimeMissing() : null);
+// Nano 를 설치하지 않은 맥에서는 whisper 만으로 녹음한다
+const defaultEngine = () => (engineMissing(ENGINES["nano-whisper"]) ? "whisper" : "nano-whisper");
+// engine 이 없는 meta.json 은 고르는 기능이 생기기 전, whisper 로만 전사하던 때의 회의다
+const engineOf = (meta) => ENGINES[meta && meta.engine] || ENGINES.whisper;
+
 // ─── 상태 ───────────────────────────────────────────
-let whisperStreamProc = null;
-let whisperCliProc = null;
+let realtimeProc = null;   // 실시간 자막 자식 (whisper-stream 또는 cohere_stt.py stream)
+let preciseProc = null;    // 정밀 전사 자식 (whisper-cli 또는 cohere_stt.py file)
 const claudeSummaryProcs = new Set();
 const summarizingDirs = new Set();   // 회의록 작성 중인 회의 (연달아 끝낸 회의·다시 만들기가 겹칠 수 있다)
 const activeFfmpeg = new Set();   // 변환·concat 자식도 종료 시 정리한다
@@ -152,7 +228,7 @@ let currentMeetingDir = null;
 let currentPrompt = "";
 let currentMeta = null;
 let realtimeLines = [];   // 실시간 STT 결과
-let transcriptLines = []; // whisper-cli 정밀 결과 (기존 호환)
+let transcriptLines = []; // 정밀 전사 결과 (기존 호환)
 let fileSizeInterval = null;
 let recordingWavPath = "";
 
@@ -228,15 +304,15 @@ async function shutdown(sig) {
     if (currentPart && currentPart.recorder) currentPart.recorder.close();
     if (currentPart && currentPart.activeAttempt) {
       await stopRealtime(currentPart.activeAttempt);
-    } else if (whisperStreamProc) {
-      whisperStreamProc.kill("SIGTERM");
+    } else if (realtimeProc) {
+      realtimeProc.kill("SIGTERM");
     }
   } catch (err) {
     console.error(`[System] 정리 중 오류: ${err.message}`);
   }
-  // whisper-cli 와 ffmpeg 도 실제로 죽을 때까지 기다린다.
+  // 정밀 전사와 ffmpeg 도 실제로 죽을 때까지 기다린다.
   // SIGTERM 을 보내고 바로 exit 하면 제품 프로세스가 고아가 될 수 있다.
-  const kids = [whisperCliProc, ...claudeSummaryProcs, ...activeFfmpeg].filter(Boolean);
+  const kids = [preciseProc, ...claudeSummaryProcs, ...activeFfmpeg].filter(Boolean);
   await Promise.all(kids.map((p) => new Promise((resolve) => {
     if (p.exitCode !== null || p.signalCode !== null) { resolve(); return; }
     const timer = setTimeout(() => { try { p.kill("SIGKILL"); } catch (_) {} resolve(); }, 3000);
@@ -342,6 +418,7 @@ function sessionViewFor(identity, clientId) {
     sourceConnected: !!sourceWs,
     // 다른 사람의 개인 모드 회의면 "누군가 녹음 중" 이라는 사실만 알린다
     sessionVisible: visible,
+    engine: visible && currentMeta ? currentMeta.engine : null,
     meetingId: visible && currentMeetingDir ? path.basename(currentMeetingDir) : null,
     part: currentPart ? currentPart.index : null,
   };
@@ -382,9 +459,10 @@ function findSocket(clientId) {
   return found;
 }
 
-// ─── whisper-stream 실시간 자막 ─────────────────────
+// ─── 실시간 자막 ────────────────────────────────────
 //
-// 녹음기는 서버(PcmRecorder)다. whisper-stream 은 --pcm-stdin 으로 같은 샘플을 받아 자막만 만든다.
+// 녹음기는 서버(PcmRecorder)다. 자막 프로세스(whisper-stream --pcm-stdin 또는 cohere_stt.py stream)는
+// 같은 샘플을 stdin 으로 받아 자막만 만든다. 두 엔진의 출력 규약은 같다 (lib/ndjson.js).
 // 그래서 여기서 무엇이 실패해도 녹음은 계속된다 — 경고만 띄우고, 회의 전체는 정밀 STT 가 다시 훑는다.
 let sttAttemptSeq = 0;
 // stdin 에 쌓인 양이 이만큼이면 자막이 녹음을 따라가지 못하는 것이다. 자막만 내린다.
@@ -394,9 +472,10 @@ const REALTIME_EOF_GRACE_MS = Number(process.env.REALTIME_EOF_GRACE_MS) || 3000;
 
 function startRealtime(part, opts = {}) {
   const forceCpu = !!opts.forceCpu;
+  const stt = part.stt;
   const attempt = {
     attemptId: ++sttAttemptSeq, forceCpu,
-    // whisper-stream 의 샘플 위치는 **자기 stdin 기준**이다. 이 attempt 가 받은 첫 샘플이
+    // 자막 프로세스의 샘플 위치는 **자기 stdin 기준**이다. 이 attempt 가 받은 첫 샘플이
     // part 안에서 몇 번째인지 기억해 observation 의 절대 위치를 맞춘다 (CPU 재시도는 중간부터 받는다).
     inputOffset: part.recorder ? part.recorder.written : 0,
     proc: null, parser: null, ready: false, spawnError: null, result: null,
@@ -406,25 +485,15 @@ function startRealtime(part, opts = {}) {
   part.activeAttempt = attempt;
   if (!part.attemptId) part.attemptId = attempt.attemptId;
 
-  const exec = ensureExecutable(WHISPER_STREAM);
-  if (!exec.ok) {
-    attempt.spawnError = new Error(exec.error);
-    onRealtimeExit(part, attempt, null, null);
-    return attempt;
-  }
-  if (!fs.existsSync(STREAM_MODEL)) {
-    attempt.spawnError = new Error(`실시간 STT 모델이 없습니다: ${STREAM_MODEL}`);
+  const missing = stt.realtimeMissing();
+  if (missing) {
+    attempt.spawnError = new Error(missing);
     onRealtimeExit(part, attempt, null, null);
     return attempt;
   }
 
-  const args = [
-    "-m", STREAM_MODEL, "-l", "ko",
-    "--step", "3000", "--length", "8000", "-vth", "0.6", "--keep", "200",
-    "--json", "--pcm-stdin",
-  ];
-  if (forceCpu) args.push("-ng");
-  console.log(`[System] whisper-stream 시작 (part ${part.index}, attempt ${attempt.attemptId}${forceCpu ? ", CPU" : ""}, 입력 offset ${attempt.inputOffset})`);
+  const [bin, args] = stt.realtimeCommand(forceCpu);
+  console.log(`[System] 실시간 자막 시작: ${stt.label} (part ${part.index}, attempt ${attempt.attemptId}${forceCpu ? ", CPU" : ""}, 입력 offset ${attempt.inputOffset})`);
 
   attempt.parser = createStreamParser({
     onReady: () => {
@@ -435,19 +504,19 @@ function startRealtime(part, opts = {}) {
       broadcast("stt-ready", { elapsedMs: elapsed, cpu: forceCpu, attemptId: attempt.attemptId }, part.meetingDir);
     },
     onWindow: (w) => recordObservation(part, attempt, w),
-    onParseError: (e) => console.error(`[System] whisper-stream stdout 파싱 실패 (${e.reason}): ${e.line}`),
+    onParseError: (e) => console.error(`[System] 실시간 자막 stdout 파싱 실패 (${e.reason}): ${e.line}`),
   });
 
   let proc;
   try {
-    proc = spawn(WHISPER_STREAM, args, { cwd: __dirname, stdio: ["pipe", "pipe", "pipe"] });
+    proc = spawn(bin, args, { cwd: __dirname, stdio: ["pipe", "pipe", "pipe"] });
   } catch (err) {
     attempt.spawnError = err;
     onRealtimeExit(part, attempt, null, null);
     return attempt;
   }
   attempt.proc = proc;
-  whisperStreamProc = proc;
+  realtimeProc = proc;
   proc.stdin.on("error", () => {});   // 자식이 먼저 죽으면 EPIPE — close 에서 처리한다
 
   attempt.timers.push(setTimeout(() => {
@@ -469,7 +538,7 @@ function startRealtime(part, opts = {}) {
   proc.stderr.on("data", (chunk) => {
     const msg = chunk.toString().trim();
     if (!msg) return;
-    console.log(`[whisper-stream] ${msg}`);
+    console.log(`[${stt.label} 자막] ${msg}`);
     if (/\berror\b:/i.test(msg) || /failed to/i.test(msg)) {
       const line = msg.split("\n")[0];
       if (attempt.ready) {
@@ -496,15 +565,15 @@ function onRealtimeExit(part, attempt, code, signal) {
     exitCode: code, signal, forcedKill: !!attempt.forcedKill,
     parseErrors: attempt.parser ? attempt.parser.parseErrors : [],
   };
-  if (attempt.proc && whisperStreamProc === attempt.proc) whisperStreamProc = null;
-  console.log(`[System] whisper-stream 종료 (attempt ${attempt.attemptId}, code ${code}, signal ${signal}, ready=${attempt.ready})`);
+  if (attempt.proc && realtimeProc === attempt.proc) realtimeProc = null;
+  console.log(`[System] 실시간 자막 종료 (attempt ${attempt.attemptId}, code ${code}, signal ${signal}, ready=${attempt.ready})`);
   if (attempt.closeResolve) attempt.closeResolve(attempt.result);
 
   // 우리가 내린 것이거나, 이미 끝난 part 면 할 일이 없다
   if (attempt.stopRequested || part.activeAttempt !== attempt || part.status !== "recording") return;
 
   // 준비 전에 죽었으면 Metal 초기화 문제일 수 있다 — CPU 로 한 번 더 (실행 자체가 안 된 경우는 제외)
-  if (!attempt.ready && !attempt.forceCpu && !attempt.spawnError) {
+  if (part.stt.cpuRetry && !attempt.ready && !attempt.forceCpu && !attempt.spawnError) {
     console.log(`[System] attempt ${attempt.attemptId} 준비 전 종료 — CPU 재시도`);
     broadcast("recording-error", {
       message: "실시간 자막이 준비 전에 종료돼 CPU 모드로 재시도합니다 — 녹음은 진행 중입니다",
@@ -539,7 +608,7 @@ function feedRealtime(part, pcm) {
   const a = part.activeAttempt;
   if (!a || !a.proc || a.result || a.stopRequested || !a.proc.stdin.writable) return;
   if (a.proc.stdin.writableLength > REALTIME_BACKLOG_BYTES) {
-    // 버리면 whisper-stream 의 샘플 위치가 녹음과 어긋난다. 차라리 자막을 내린다.
+    // 버리면 자막 프로세스의 샘플 위치가 녹음과 어긋난다. 차라리 자막을 내린다.
     a.stopRequested = true;
     try { a.proc.kill("SIGKILL"); } catch (_) {}
     realtimeUnavailable(part, "자막 처리가 녹음 속도를 따라가지 못합니다");
@@ -548,7 +617,7 @@ function feedRealtime(part, pcm) {
   a.proc.stdin.write(pcm);
 }
 
-// stdin 을 닫으면 whisper-stream 이 EOF 를 보고 스스로 끝난다 (--pcm-stdin).
+// stdin 을 닫으면 자막 프로세스가 EOF 를 보고 스스로 끝난다.
 // SIGTERM 부터 보내면 stdin reader 스레드가 fread 에 묶여 종료가 늦어진다.
 function stopRealtime(attempt) {
   return new Promise((resolve) => {
@@ -615,7 +684,7 @@ function recordObservation(part, attempt, w) {
     // 이미 끝난 세션의 늦은 window 가 다음 회의의 자막에 섞이지 않게 한다
     if (part.meetingDir !== currentMeetingDir) continue;
     realtimeLines.push(entry);
-    if (text.length >= 2 && !isHallucination(text)) broadcast("transcript", { line: entry }, part.meetingDir);
+    if (!part.stt.isNoise(text)) broadcast("transcript", { line: entry }, part.meetingDir);
   }
 }
 
@@ -825,6 +894,7 @@ function beginPart() {
   const part = {
     index,
     meetingDir: currentMeetingDir,
+    stt: engineOf(currentMeta).realtime,
     attempts: [],
     activeAttempt: null,
     attemptId: null,
@@ -1036,7 +1106,7 @@ function runWhisperCli(wavPath, prompt) {
     console.log(`[System] Whisper-cli 실행: ${args.join(" ")}`);
 
     const whisper = spawn(WHISPER_CLI, args, { cwd: __dirname });
-    whisperCliProc = whisper;
+    preciseProc = whisper;
     let stdout = "";
     let stderr = "";
 
@@ -1056,7 +1126,7 @@ function runWhisperCli(wavPath, prompt) {
 
     whisper.on("close", (code) => {
       console.log(`[System] Whisper-cli 종료 (exit code: ${code})`);
-      if (whisperCliProc === whisper) whisperCliProc = null;
+      if (preciseProc === whisper) preciseProc = null;
       if (code !== 0) {
         reject(new Error(`whisper-cli 실패 (code: ${code}): ${stderr}`));
         return;
@@ -1071,7 +1141,7 @@ function runWhisperCli(wavPath, prompt) {
     });
 
     whisper.on("error", (err) => {
-      if (whisperCliProc === whisper) whisperCliProc = null;
+      if (preciseProc === whisper) preciseProc = null;
       reject(err);
     });
   });
@@ -1096,6 +1166,15 @@ app.get("/api/status", (req, res) => {
     whisperStreamExecutable: ensureExecutable(WHISPER_STREAM).ok,
     modelExists: fs.existsSync(CLI_MODEL),
     streamModelExists: fs.existsSync(STREAM_MODEL),
+    engines: Object.entries(ENGINES).map(([id, e]) => {
+      const missing = engineMissing(e);
+      return {
+        id, label: e.label, usesPrompt: e.precise.usesPrompt, available: !missing,
+        // 이유에는 이 맥의 경로가 들어 있다 — 주인에게만 보여준다
+        reason: missing ? (owner ? missing : "서버에 준비되지 않았습니다") : null,
+      };
+    }),
+    defaultEngine: defaultEngine(),
     whisperDir: owner ? __dirname : null,
     // 맥 앱이 종료 전에 확인한다 — 회의록 작성 중에 서버를 내리면 작업이 사라진다
     summarizing: summarizingDirs.size > 0,
@@ -1125,23 +1204,23 @@ app.post("/api/start", async (req, res) => {
     return res.status(403).json({ error: "개인 모드는 이 서버 주인만 쓸 수 있습니다" });
   }
 
+  const engineId = req.body.engine === undefined ? defaultEngine() : req.body.engine;
+  if (typeof engineId !== "string" || !Object.hasOwn(ENGINES, engineId)) {
+    return res.status(400).json({ error: "알 수 없는 음성인식 모델입니다. 페이지를 새로고침하세요." });
+  }
+  const engine = ENGINES[engineId];
   // 존재 여부만 보지 않고 실행 가능한지까지 본다. 회의를 다 끝낸 뒤 EACCES 로
   // 정밀 STT 가 통째로 날아가는 것을 여기서 막는다.
-  const cliExec = ensureExecutable(WHISPER_CLI);
-  if (!cliExec.ok) {
-    return res.status(500).json({ error: cliExec.error });
-  }
-  if (!fs.existsSync(CLI_MODEL)) {
-    return res.status(500).json({ error: `정밀 STT 모델을 찾을 수 없습니다: ${CLI_MODEL}` });
-  }
+  const missing = engineMissing(engine);
+  if (missing) return res.status(500).json({ error: missing });
 
   const ws = findSocket(clientId);
   if (!ws) {
     return res.status(409).json({ error: "실시간 연결이 아직 없습니다. 잠시 뒤 다시 시도하세요." });
   }
   // 실시간 자막은 없어도 녹음은 된다. 실행 비트만 미리 복구해 둔다.
-  const streamExec = ensureExecutable(WHISPER_STREAM);
-  if (!streamExec.ok) console.error(`[System] ${streamExec.error} — 실시간 자막 없이 녹음합니다`);
+  const realtimeMissing = engine.realtime.realtimeMissing();
+  if (realtimeMissing) console.error(`[System] ${realtimeMissing} — 실시간 자막 없이 녹음합니다`);
 
   setState(S.PREPARING, { part: 0 });
 
@@ -1162,15 +1241,14 @@ app.post("/api/start", async (req, res) => {
   const participants = people.cleanParticipants(req.body.participants);
   currentPrompt = buildWhisperPrompt(mode, topic, participants);
   currentMeta = {
-    mode, topic, participants, prompt: currentPrompt, startedAt: kstISO(),
+    mode, topic, participants, engine: engineId, prompt: currentPrompt, startedAt: kstISO(),
     // 누가 어디서 녹음했는지 (원격 녹음)
     startedBy: you.email || null,
     capture: { source: "browser", via: you.via, sample_rate: 16000 },
-    // 사용 모드와 파라미터를 기록한다 (PLAN.md 결정 20)
-    stream: { mode: "sliding", step_ms: 3000, length_ms: 8000, keep_ms: 200, vad_thold: 0.6 },
+    stream: engine.realtime.streamMeta,
   };
 
-  console.log(`[System] 모드: ${mode}, 주제: "${topic}", 참석자: ${participants.length}명, 시작: ${you.email || you.role} / work: ${sessionWorkDir}`);
+  console.log(`[System] 모델: ${engine.label}, 모드: ${mode}, 주제: "${topic}", 참석자: ${participants.length}명, 시작: ${you.email || you.role} / work: ${sessionWorkDir}`);
   fs.writeFileSync(path.join(currentMeetingDir, "meta.json"), JSON.stringify(currentMeta, null, 2), "utf-8");
 
   try {
@@ -1443,6 +1521,7 @@ async function doStop({ sentSeq = null, reason = null, respond: respondOnce }) {
     const sess = {
       meetingDir: currentMeetingDir,
       prompt: currentPrompt,
+      stt: engineOf(currentMeta).precise,
       workDir: sessionWorkDir,
     };
 
@@ -1452,11 +1531,15 @@ async function doStop({ sentSeq = null, reason = null, respond: respondOnce }) {
       status: "start",
       step: "precise",
       duration: durationSec,
-      message: `정밀 STT 변환 중... (~${Math.ceil(durationSec / 60)}분 분량)`,
+      message: `${sess.stt.label} 로 정밀 STT 변환 중... (~${Math.ceil(durationSec / 60)}분 분량)`,
     });
 
-    const cliResult = await runWhisperCli(fullWavPath, sess.prompt);
-    const sessionTranscript = cliResult.lines;
+    const sessionTranscript = await sess.stt.transcribe(fullWavPath, {
+      prompt: sess.prompt,
+      onProgress: (pct) => broadcast("transcribing", {
+        status: "progress", message: `${sess.stt.label} 로 정밀 STT 변환 중... ${pct}%`,
+      }, sess.meetingDir),
+    });
     transcriptLines = sessionTranscript;   // 기존 UI 호환
 
     const preciseText = sessionTranscript.map((l) => l.text).join("\n");
@@ -1619,6 +1702,7 @@ app.get("/api/meetings", (req, res) => {
     if (meta) {
       item.mode = meta.mode;
       item.topic = meta.topic;
+      item.engineLabel = engineOf(meta).label;
       item.participants = people.cleanParticipants(meta.participants);
       item.startedBy = meta.startedBy || null;
     }
@@ -1780,6 +1864,7 @@ server.listen(PORT, HOST, () => {
   console.log(`  ║  whisper-stream: ${fs.existsSync(WHISPER_STREAM) ? "✅ found" : "❌ not found"}              ║`);
   console.log(`  ║  Model(정밀):    ${fs.existsSync(CLI_MODEL) ? "✅ found" : "❌ not found"}              ║`);
   console.log(`  ║  Model(실시간):  ${fs.existsSync(STREAM_MODEL) ? "✅ found" : "❌ not found"}              ║`);
+  console.log(`  ║  Transcribe 2.0 Nano: ${cohere.missingReason() ? "❌ 없음 (tools/setup-cohere.sh)" : "✅ found"}`);
   console.log("  ╚══════════════════════════════════════════╝");
   console.log("");
   console.log("  파이프라인: 실시간STT → 정밀STT → (로컬 병합 미구현: 정밀 결과 사용)");
